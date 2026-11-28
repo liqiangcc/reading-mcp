@@ -898,6 +898,9 @@ fn sentence_boundary_end(
 ) -> Option<usize> {
     match chars[index] {
         '。' | '！' | '？' => Some(extend_terminal_cluster(chars, index, parity)),
+        '．' | '｡' if cjk_full_stop_is_terminal(chars, index) => {
+            Some(extend_terminal_cluster(chars, index, parity))
+        }
         '!' | '?' if ascii_terminal_is_terminal(chars, index, parity) => {
             Some(extend_terminal_cluster(chars, index, parity))
         }
@@ -906,6 +909,26 @@ fn sentence_boundary_end(
         }
         _ => None,
     }
+}
+
+/// `．` (U+FF0E) and `｡` (U+FF61) are the fullwidth and halfwidth forms of `。`: editions of
+/// classical CJK texts set every sentence end with `．`, and the ASCII period rules never see it.
+/// They end a sentence exactly where `。` does, and the terminal cluster absorbs a following
+/// closer the same way, except when they are list numbering or a decimal point after a digit or
+/// a Latin letter (`１．`, `3．`, `A．`, `3．14`). CJK has no decimal separator of this shape, so
+/// the guard only has to protect Latin-script numbering inside CJK text.
+fn cjk_full_stop_is_terminal(chars: &[char], index: usize) -> bool {
+    !index
+        .checked_sub(1)
+        .and_then(|position| chars.get(position))
+        .is_some_and(|ch| is_numbering_or_decimal_neighbour(*ch))
+}
+
+/// A character whose following `．` is a numbering or decimal separator, not a sentence end.
+fn is_numbering_or_decimal_neighbour(ch: char) -> bool {
+    ch.is_ascii_digit()
+        || ch.is_ascii_alphabetic()
+        || matches!(ch, '\u{FF10}'..='\u{FF19}' | '\u{FF21}'..='\u{FF3A}' | '\u{FF41}'..='\u{FF5A}')
 }
 
 fn ascii_terminal_is_terminal(chars: &[char], index: usize, parity: &QuoteParity) -> bool {
@@ -1403,7 +1426,7 @@ fn extend_terminal_cluster(chars: &[char], index: usize, parity: &QuoteParity) -
 }
 
 fn is_terminal_mark(ch: char) -> bool {
-    matches!(ch, '.' | '!' | '?' | '。' | '！' | '？')
+    matches!(ch, '.' | '!' | '?' | '。' | '！' | '？' | '．' | '｡')
 }
 
 /// The unambiguous closers: brackets and the curly CJK quotes. The fullwidth `）` and the
@@ -2828,6 +2851,36 @@ mod tests {
             (
                 "as in Smith et al. The next step is W.",
                 vec!["as in Smith et al.", "The next step is W."],
+            ),
+        ] {
+            let mut document = document(vec![section("s", None, text, Vec::new())]);
+            document.media_type = MediaType("text/markdown".into());
+            assert_eq!(pdf6g_sentences(&document), vec![expected], "{text}");
+        }
+    }
+
+    /// The fullwidth full stop `．` (U+FF0E) and the halfwidth `｡` (U+FF61) end a sentence
+    /// where `。` does, in every format, and the terminal cluster absorbs a following closer the
+    /// same way. A `．` after a digit or a Latin letter is list numbering or a decimal point
+    /// (`１．`, `3．`, `A．`, `3．14`) and does not end the sentence. ASCII `.` behaviour is
+    /// unchanged.
+    #[test]
+    fn fullwidth_full_stop_ends_a_cjk_sentence_without_numbering_guards() {
+        for (text, expected) in [
+            ("甲．乙。", vec!["甲．", "乙。"]),
+            ("甲｡乙。", vec!["甲｡", "乙。"]),
+            ("甲．．乙。", vec!["甲．．", "乙。"]),
+            ("甲．」乙。", vec!["甲．」", "乙。"]),
+            ("甲．”乙。", vec!["甲．”", "乙。"]),
+            ("１．概述。", vec!["１．概述。"]),
+            ("3．概述。", vec!["3．概述。"]),
+            ("A．概述。", vec!["A．概述。"]),
+            ("3．14 是圆周率。", vec!["3．14 是圆周率。"]),
+            ("甲． 乙。", vec!["甲．", "乙。"]),
+            ("甲．3 人。", vec!["甲．", "3 人。"]),
+            (
+                "Version 3.14 stays. Next one.",
+                vec!["Version 3.14 stays.", "Next one."],
             ),
         ] {
             let mut document = document(vec![section("s", None, text, Vec::new())]);

@@ -74,7 +74,7 @@ async fn canonical_sentence_search_hands_off_exact_text_locator() {
     assert!(hit.text_locator.normalized_range.is_some());
     assert_eq!(
         hit.text_locator.segmentation_version.as_deref(),
-        Some("text-segmentation/v3")
+        Some("text-segmentation/v4")
     );
 
     // The locator hands off to a v2 read handle: the same unit, through `read`.

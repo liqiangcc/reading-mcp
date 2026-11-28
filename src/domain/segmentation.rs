@@ -2994,8 +2994,8 @@ mod tests {
         for (text, expected) in [
             // The owner-book defect: `）` after `。` inside fullwidth parentheses.
             (
-                "（你可以看一下 AWS 上的 Simple Workflow 服务。）",
-                vec!["（你可以看一下 AWS 上的 Simple Workflow 服务。）"],
+                "（你可以先看一下官方文档。）",
+                vec!["（你可以先看一下官方文档。）"],
             ),
             // `。）` at the very end of a paragraph, after more prose.
             (
@@ -3081,8 +3081,8 @@ mod tests {
     fn a_closing_bracket_without_a_terminal_mark_is_untouched() {
         for (text, expected) in [
             (
-                "（你可以看一下 AWS 上的 Simple Workflow 服务）然后我们继续。",
-                vec!["（你可以看一下 AWS 上的 Simple Workflow 服务）然后我们继续。"],
+                "（你可以先看一下官方文档）然后我们继续。",
+                vec!["（你可以先看一下官方文档）然后我们继续。"],
             ),
             (
                 "Alpha (beta) gamma. Delta.",
@@ -3098,7 +3098,7 @@ mod tests {
     /// rules and under a Markdown document.
     #[test]
     fn trailing_closers_absorb_in_every_format() {
-        let text = "（你可以看一下 AWS 上的 Simple Workflow 服务。）";
+        let text = "（你可以先看一下官方文档。）";
         for media in ["application/epub+zip", "text/markdown", "application/pdf"] {
             let mut document = document(vec![section("s", None, text, Vec::new())]);
             document.media_type = MediaType(media.into());

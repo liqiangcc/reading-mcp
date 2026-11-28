@@ -1,5 +1,7 @@
 # PDF-6g: uppercase initials and `et al.` inside the sentence splitter
 
+> Status: Implemented in #253 (PDF-6g).
+
 Step-0 measurement for #232. Baseline: `PDF quality probe` run 44531503850 on
 `6992fc3` (product code `origin/main` `9274b1a`; harness-only
 `--keep-pdf-sentence-text`), 121 papers. Pricing: `scripts/pdf6f-sentence-price.py

@@ -1,5 +1,7 @@
 # LAYOUT-1: the stored section layout
 
+> Status: Implemented in #247 (LAYOUT-1): the compact `section_layout_v2` and `section_layout_chunk_v2` rows are the stored layout.
+
 `section_layout_v2` and `section_layout_chunk_v2` are what make a section's units readable without
 re-parsing the book: one header row per section with its counters and its coverages, and one row per
 8 KiB chunk of unit boundaries. They are also the largest part of the store that is not text.

@@ -1,12 +1,14 @@
 # PDF-4a: an image-only PDF reports `ocr_required`
 
+> Status: Implemented in #224 (PDF-4a).
+
 ## The bug
 
 Only the layout backend raises `ApplicationError::OcrRequired`
 (`src/parsing/layout_pdf.rs:805`, after its Python worker reports a text layer
 it cannot read and OCR is off). The default backend never raises it, so an
 image-only PDF that happens to carry a watermark opens as `ok` with almost no
-text. The local case is `/root/mcp-data/doc/naturebp.pdf`: 4 pages, `ok`, 156
+text. The local case is a 4-page image-only PDF with a watermark: 4 pages, `ok`, 156
 characters of watermark. A reader that trusts `ok` reads an empty book and never
 learns why.
 
@@ -25,10 +27,10 @@ Both shapes are fixed here:
 
 Both files are outside the repository; nothing is committed.
 
-| file | pages | extracted chars | raster coverage | before | after |
+| input | pages | extracted chars | raster coverage | before | after |
 |---|---:|---:|---:|---|---|
-| `/root/mcp-data/doc/如何培养分析能力 (孙英陆编著) (z-library.sk, 1lib.sk, z-lib.sk).pdf` | 99 | 0 | 1.0 (197 `/Image`, 0 `/Font`, 0 `/ToUnicode`) | `unreadable` | `ocr_required` — "this PDF has no text layer (99 pages, 0 characters); it needs OCR" |
-| `/root/mcp-data/doc/naturebp.pdf` | 4 | 156 (watermark) | 1.0 | `ok` | `ocr_required` — "this PDF has no text layer (4 pages, 156 characters); it needs OCR" |
+| a 99-page image-only Chinese book | 99 | 0 | 1.0 (197 `/Image`, 0 `/Font`, 0 `/ToUnicode`) | `unreadable` | `ocr_required` — "this PDF has no text layer (99 pages, 0 characters); it needs OCR" |
+| a 4-page image-only PDF with a watermark | 4 | 156 (watermark) | 1.0 | `ok` | `ocr_required` — "this PDF has no text layer (4 pages, 156 characters); it needs OCR" |
 
 The first file is the user report that motivated the message change: a pure
 image scan (99 pages, 197 image objects, no fonts at all) answered
@@ -114,7 +116,7 @@ guard. Per `tests/fixtures/scanned_pdf/generate.py`:
 * The rest are image-only scans.
 
 `F12` is the bug in miniature: a scan with a visible "Page 1" footer, 4
-extracted characters, `ok`. `naturebp.pdf` is the same shape at 156 characters.
+extracted characters, `ok`. The 4-page image-only PDF is the same shape at 156 characters.
 
 ## Step 1: chars/page distribution of the 121-document corpus
 
@@ -265,8 +267,8 @@ same server the tunnel runs and feed it the three MCP messages:
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"pdf4a","version":"0"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open_document","arguments":{"source":"/root/mcp-data/doc/naturebp.pdf"}}}' \
-  | /root/reading-mcp/target/release/reading-mcp
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open_document","arguments":{"source":"<path-to-image-only.pdf>"}}}' \
+  | ./target/release/reading-mcp
 ```
 
 The same call through the tunnel-connected client (or the HTTP binary at

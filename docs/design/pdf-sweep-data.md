@@ -1,5 +1,7 @@
 # PDF sweep data: 121 real PDFs with the production backend (PDF-5a)
 
+> Status: Measurement note (PDF-5a), merged in #222; no product code change.
+
 Measurement only. No product code changed; the corpus list is committed
 (`scripts/pdf-sweep-ids.txt`), the PDFs are not.
 

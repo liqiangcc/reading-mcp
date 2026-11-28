@@ -1,5 +1,7 @@
 # What a per-call read costs without `DocumentCache` (R1c-3a)
 
+> Status: Implemented in #207 (R1c-3c).
+
 Inventory and measurement only: this note records what each reader of
 `DocumentRepository::get_with_hash` / `get` actually touches on the decoded `Document`, and
 where the `NormalizedDocumentHash` it returns is consumed. No design proposals here; the

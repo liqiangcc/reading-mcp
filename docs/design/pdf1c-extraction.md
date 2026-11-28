@@ -1,5 +1,7 @@
 # Reading text that lopdf 0.44 does not reach (PDF-1c)
 
+> Status: Implemented in #212 (PDF-1c).
+
 ## 1. How the default backend extracts text today
 
 `src/parsing/pdf.rs:202-232` calls lopdf 0.44 twice per page:

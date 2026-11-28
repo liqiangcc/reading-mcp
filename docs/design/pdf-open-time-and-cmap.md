@@ -1,5 +1,7 @@
 # Where a PDF open spends its time, and what lopdf 0.44 does with the `/ToUnicode` CMaps that lose text (PDF-2a)
 
+> Status: Measurement note (PDF-2a), merged in #213; no product code change. The one-off workflow was removed in #279.
+
 Measurement and diagnosis only. **No product code changed**: the new files are
 `scripts/pdf-open-profile.py`, `scripts/pdf-cmap-probe.py` and
 `.github/workflows/pdf-open-profile.yml` (the workflow was removed once this PDF-2a measurement

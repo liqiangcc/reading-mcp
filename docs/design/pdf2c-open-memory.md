@@ -1,5 +1,7 @@
 # The open peak of a large PDF (PDF-2c)
 
+> Status: Implemented in #225 (PDF-2c): the measured reductions landed.
+
 One open of a large PDF held far more memory than the text it extracts: 284.1 MiB of peak RSS for
 `2401.14345`, a 36-page paper whose extracted text is 89 KB. RSS does not come back down
 afterwards, so a service pays that peak for every big PDF it opens. This note measures where the

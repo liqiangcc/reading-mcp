@@ -1,5 +1,7 @@
 # Judge the #139 guard per sentence in long PDF paragraphs (PDF-6f)
 
+> Status: Implemented in #251 (PDF-6f).
+
 Measurement for issue #232, follow-up to `pdf6e-guard-main-events.md`. The guard
 (`looks_like_unreliable_fallback_text`, `src/domain/segmentation.rs`) gives one verdict per
 paragraph: `MIN_MISSING_SPACE_GLUE_EVENTS = 3` is an absolute count over the whole paragraph,

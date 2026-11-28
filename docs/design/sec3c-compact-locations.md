@@ -1,5 +1,7 @@
 # SEC-3c: a compact section location
 
+> Status: Implemented in #228 (SEC-3c).
+
 `document_sections_v1` keeps one row per section, and its `location_json` column stores the verbatim
 `StoredLocation` JSON:
 

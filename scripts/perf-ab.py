@@ -54,8 +54,11 @@ OPEN_TIMEOUT_S = 120.0
 TEXT_BUDGET_CHARS = 1500000
 PER_DOCUMENT_MINUTES = 4.5
 READ_CALLS = 1000
-SEARCH_CALLS = 50
-SOURCE_VIEW_PAGES = 20
+# Search and source_view run enough calls that the p95 of one round does not hinge on one
+# or two outlier calls: at 50/20 calls the p95 interpolates the top two or three values,
+# which is what kept false-alarming on identical binaries.
+SEARCH_CALLS = 150
+SOURCE_VIEW_PAGES = 100
 BAR_PCT = 5.0
 FAILURE_OUTCOMES = {"parse_failed", "timeout", "oom_killed", "unreadable", "too_large",
                     "ocr_required", "download_failed"}
@@ -361,7 +364,7 @@ def corpus_mode(args) -> int:
 # --------------------------------------------------------------------------------------------
 
 def derive_queries(server: PROBE.Server, document_handle: str, cache_path: str) -> list[str]:
-    """50 deterministic search queries: 45 tokens sampled from the book, 5 nonsense strings.
+    """SEARCH_CALLS deterministic search queries: real tokens sampled from the book, 5 nonsense strings.
 
     Derived once per job with the base binary and cached in `cache_path`, so base and head run
     the identical query list in every round.
@@ -382,11 +385,12 @@ def derive_queries(server: PROBE.Server, document_handle: str, cache_path: str) 
                 cjk.append(run[:2])
             run = ""
     cjk = sorted(set(cjk))
-    tokens = latin if len(latin) >= 45 else cjk
-    if len(tokens) < 45:
+    real = SEARCH_CALLS - 5
+    tokens = latin if len(latin) >= real else cjk
+    if len(tokens) < real:
         tokens = (latin + cjk) or ["the"]
-    step = max(1, len(tokens) // 45)
-    queries = [tokens[i] for i in range(0, len(tokens), step)][:45]
+    step = max(1, len(tokens) // real)
+    queries = [tokens[i] for i in range(0, len(tokens), step)][:real]
     queries += ["xqzjvqq", "zzqwxjv", "qqqvwxz", "jxvqzww", "wqzxjvq"]
     queries = queries[:SEARCH_CALLS]
     with open(cache_path, "w", encoding="utf-8") as handle:

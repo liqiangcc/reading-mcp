@@ -209,8 +209,8 @@ cargo test --locked --all-features
 ### `Perf A/B` — `.github/workflows/perf-ab.yml`
 
 Builds base and head and measures them interleaved on one runner: the 121-id PDF sweep corpus
-(open seconds, peak RSS, extracted-text sha), 1,000 `read` and 50 `search` calls on a large EPUB,
-and `source_view` on 20 pages. The read-path probes interleave at chunk granularity: inside every
+(open seconds, peak RSS, extracted-text sha), 1,000 `read` and 150 `search` calls on a large EPUB,
+and `source_view` on 100 pages. The read-path probes interleave at chunk granularity: inside every
 round the base and head sessions stay open side by side and alternate chunks of the calls, so a
 multi-second interference burst covers both sides equally instead of one side's whole round.
 `scripts/perf-ab.py` computes per-id paired ratios (head over base,

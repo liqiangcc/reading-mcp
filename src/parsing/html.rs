@@ -335,12 +335,7 @@ fn collect_content(
         }
 
         let text = match tag {
-            "pre" => element
-                .text()
-                .collect::<Vec<_>>()
-                .join("")
-                .trim()
-                .to_string(),
+            "pre" => preformatted_text(element),
             "table" => normalized_table_text(element)?,
             _ => normalized_element_text(element),
         };
@@ -893,6 +888,116 @@ fn is_cjk_text(ch: char) -> bool {
 
 fn is_clause_punctuation(ch: char) -> bool {
     matches!(ch, '。' | '，' | '、' | '；' | '：' | ',' | ';' | ':')
+}
+
+/// A whitespace character that indents a line rather than separating markup: the books use
+/// `U+00A0` runs and tabs for the indentation of a code line, while pretty-printed markup uses
+/// spaces and newlines.
+fn is_line_indent(value: char) -> bool {
+    value.is_whitespace() && !matches!(value, ' ' | '\n' | '\r')
+}
+
+/// Text of a `<pre>` block, with its line structure kept.
+///
+/// Many EPUB listings put one line of code in one element
+/// (`<pre><code><div>alpha();</div><div>beta();</div></code></pre>`), so joining only the text
+/// nodes glued the lines together (`alpha();beta();`). A `<br>` and a block-level child (`div`,
+/// `p`) end the current line; a literal newline in a text node is kept. Inline elements still
+/// concatenate as before, and the whole listing stays one block.
+fn preformatted_text(element: ElementRef<'_>) -> String {
+    // A `<pre>` that uses elements for its lines is usually pretty-printed too: the newlines
+    // and indentation *between* those elements are markup, not code. Drop such whitespace-only
+    // text nodes, otherwise every listing would gain a blank line between its lines.
+    let has_block_children = element
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .any(|node| matches!(node.value().name(), "div" | "p" | "br"));
+    let mut lines = PreformattedLines::default();
+    collect_preformatted_lines(element, has_block_children, &mut lines);
+    lines.finish()
+}
+
+#[derive(Default)]
+struct PreformattedLines {
+    text: String,
+}
+
+impl PreformattedLines {
+    fn push_text(&mut self, value: &str) {
+        for (index, part) in value.split('\n').enumerate() {
+            if index > 0 {
+                // A literal newline is content: keep a blank line as a blank line.
+                self.end_line();
+            }
+            self.text.push_str(part);
+        }
+    }
+
+    fn end_line(&mut self) {
+        self.text.push('\n');
+    }
+
+    /// A block boundary only starts a new line when the current line has content, so the
+    /// element after a closing `</div>` does not leave an empty line behind.
+    ///
+    /// A trailing run of line indentation (`U+00A0`, a tab) belongs to the line that starts
+    /// here, not to the one that just ended.
+    fn end_open_line(&mut self) {
+        let keep = self.text.trim_end_matches(is_line_indent).len();
+        if keep == 0 || self.text[..keep].ends_with('\n') {
+            return;
+        }
+        self.text.insert(keep, '\n');
+    }
+
+    fn finish(self) -> String {
+        self.text.trim().to_string()
+    }
+}
+
+fn collect_preformatted_lines(
+    element: ElementRef<'_>,
+    has_block_children: bool,
+    lines: &mut PreformattedLines,
+) {
+    for child in element.children() {
+        match child.value() {
+            Node::Text(text) => {
+                let value: &str = &text.text;
+                if has_block_children && value.trim().is_empty() {
+                    // Markup whitespace between the line elements: drop it, but keep the
+                    // indentation of the next line.
+                    let kept: String = value
+                        .chars()
+                        .filter(|value| is_line_indent(*value))
+                        .collect();
+                    if !kept.is_empty() {
+                        lines.push_text(&kept);
+                    }
+                    continue;
+                }
+                lines.push_text(value);
+            }
+            Node::Element(data) => {
+                let tag = data.name();
+                if tag == "br" {
+                    lines.end_line();
+                    continue;
+                }
+                let block_level = matches!(tag, "div" | "p");
+                if block_level {
+                    lines.end_open_line();
+                }
+                if let Some(child_element) = ElementRef::wrap(child) {
+                    collect_preformatted_lines(child_element, has_block_children, lines);
+                }
+                if block_level {
+                    lines.end_open_line();
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn normalized_table_text(element: ElementRef<'_>) -> Result<String, ApplicationError> {

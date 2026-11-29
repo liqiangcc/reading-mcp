@@ -176,6 +176,120 @@ fn block_texts(document: &reading_mcp::domain::Document) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn epub_pre_with_one_div_per_line_keeps_line_breaks() {
+    let document = EpubParser::new(ArchiveLimits::default())
+        .parse(epub_resource(build_epub_fixture_with_pre_chapter(
+            r#"<h1 id="chapter">Listings</h1>
+<pre id="listing"><code><div>width = 3;</div>
+<div>height = width * 2;</div>
+<div>area = width * height;</div></code></pre>"#,
+        )))
+        .await
+        .expect("EPUB should parse");
+    let map = document
+        .normalized_block_map()
+        .expect("EPUB block map should validate")
+        .expect("EPUB block map should exist");
+    assert_eq!(map.blocks.len(), 1);
+    assert_eq!(map.blocks[0].kind, NormalizedBlockKind::Preformatted);
+
+    let owner = document
+        .find_section(&map.blocks[0].owner_section_id)
+        .expect("block owner should exist");
+    let expected = "width = 3;\nheight = width * 2;\narea = width * height;";
+    assert_eq!(owner.content, expected);
+    assert_eq!(
+        owner
+            .normalized_text_slice(map.blocks[0].normalized_range)
+            .expect("range should resolve"),
+        expected
+    );
+
+    // One unit per listing, as before: the lines are joined inside the unit, not split into
+    // units of their own.
+    let units = document.paragraph_text_units().units;
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0].text, expected);
+}
+
+#[tokio::test]
+async fn pre_line_breaks_come_from_br_and_block_children_but_not_from_inline_markup() {
+    let document = HtmlParser
+        .parse(html_resource(
+            r#"<html><body><h1>Chapter</h1>
+<pre id="br">first();<br>second();</pre>
+<pre id="literal">  keep = 1;
+  keep += 2;</pre>
+<pre id="inline">call(<code>a</code>+<b>b</b>)</pre>
+<p id="paragraph">one <br> two</p>
+</body></html>"#,
+        ))
+        .await
+        .expect("HTML should parse");
+    let map = document
+        .normalized_block_map()
+        .expect("block map should validate")
+        .expect("block map should exist");
+    assert_eq!(
+        map.blocks
+            .iter()
+            .map(|block| block.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            NormalizedBlockKind::Preformatted,
+            NormalizedBlockKind::Preformatted,
+            NormalizedBlockKind::Preformatted,
+            NormalizedBlockKind::Paragraph,
+        ]
+    );
+    let owner = document
+        .find_section(&map.blocks[0].owner_section_id)
+        .expect("block owner should exist");
+    let texts = map
+        .blocks
+        .iter()
+        .map(|block| {
+            owner
+                .normalized_text_slice(block.normalized_range)
+                .expect("range should resolve")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(texts[0], "first();\nsecond();");
+    // A listing that already had literal newlines is byte-identical: its indentation is code.
+    assert_eq!(texts[1], "keep = 1;\n  keep += 2;");
+    // Inline markup still concatenates: no new line is invented around it.
+    assert_eq!(texts[2], "call(a+b)");
+    // Outside `<pre>` nothing changes: a `<br>` in a paragraph is still one line.
+    assert_eq!(texts[3], "one two");
+}
+
+#[tokio::test]
+async fn pre_line_break_keeps_the_indentation_of_the_next_line() {
+    let document = HtmlParser
+        .parse(html_resource(
+            "<html><body><h1>Chapter</h1>\n<pre id=\"listing\"><code><div>if (ready) {</div>\u{a0}\u{a0}\u{a0}\u{a0}<div>start();</div><div>}</div></code></pre>\n</body></html>",
+        ))
+        .await
+        .expect("HTML should parse");
+    let map = document
+        .normalized_block_map()
+        .expect("block map should validate")
+        .expect("block map should exist");
+    assert_eq!(map.blocks.len(), 1);
+    let owner = document
+        .find_section(&map.blocks[0].owner_section_id)
+        .expect("block owner should exist");
+    // The run of `U+00A0` between the line elements indents the line it precedes; it does not
+    // trail the line before it, and the pretty-printing around it adds no blank line.
+    assert_eq!(
+        owner
+            .normalized_text_slice(map.blocks[0].normalized_range)
+            .expect("range should resolve"),
+        "if (ready) {\n\u{a0}\u{a0}\u{a0}\u{a0}start();\n}"
+    );
+}
+
+#[tokio::test]
 async fn headingless_html_blocks_keep_contiguous_source_order() {
     let document = HtmlParser
         .parse(html_resource(
@@ -684,6 +798,16 @@ fn build_epub_fixture_with_chapter(title: &str, chapter: &str, chapter_body: &st
 }
 
 fn build_epub_fixture() -> Vec<u8> {
+    build_epub_fixture_with_pre_chapter(
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<h1 id="chapter">Visible Chapter</h1>
+<p id="p1">Opening paragraph.</p>
+<pre>let x = 1;</pre>
+</body></html>"#,
+    )
+}
+
+fn build_epub_fixture_with_pre_chapter(chapter: &str) -> Vec<u8> {
     build_zip(&[
         ("mimetype", "application/epub+zip"),
         (
@@ -711,14 +835,7 @@ fn build_epub_fixture() -> Vec<u8> {
 <nav epub:type="toc"><ol><li><a href="chapter.xhtml#chapter">Publisher Chapter</a></li></ol></nav>
 </body></html>"#,
         ),
-        (
-            "OPS/chapter.xhtml",
-            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
-<h1 id="chapter">Visible Chapter</h1>
-<p id="p1">Opening paragraph.</p>
-<pre>let x = 1;</pre>
-</body></html>"#,
-        ),
+        ("OPS/chapter.xhtml", chapter),
     ])
 }
 

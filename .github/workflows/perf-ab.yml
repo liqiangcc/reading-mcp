@@ -111,7 +111,7 @@ jobs:
         id: verify
         run: |
           echo "measure=true" >> "$GITHUB_OUTPUT"
-          if [ "${{ needs.resolve.outputs.base }}" = "${{ needs.resolve.outputs.head}}" ]; then
+          if [ "${{ needs.resolve.outputs.base }}" = "${{ needs.resolve.outputs.head }}" ]; then
             echo "base and head are the same commit: an A/A noise probe, measuring"
           elif cmp -s "$RUNNER_TEMP/out/reading-mcp-base" "$RUNNER_TEMP/out/reading-mcp-head"; then
             src_base=$(git -C base-src rev-parse HEAD:src)

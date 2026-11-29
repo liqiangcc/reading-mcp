@@ -215,11 +215,6 @@ impl Document {
         let normalized_document_hash = self.normalized_document_hash();
         Ok(segmentation.materialize(self, &normalized_document_hash))
     }
-
-    pub fn text_unit_sets(&self) -> (ParagraphTextUnitSet, SentenceTextUnitSet) {
-        self.try_text_unit_sets()
-            .expect("canonical normalized block map must be valid for Sentence materialization")
-    }
 }
 
 pub(crate) fn paragraph_text_unit_id(

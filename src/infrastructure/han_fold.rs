@@ -356,7 +356,7 @@ pub(crate) fn fold(text: &str) -> Cow<'_, str> {
 }
 
 /// The Simplified target of one Traditional character, or `None` when it folds to itself.
-fn t2s(ch: char) -> Option<char> {
+pub(crate) fn t2s(ch: char) -> Option<char> {
     let code = ch as u32;
     if !(BLOCK_FIRST..=BLOCK_LAST).contains(&code) {
         return None;

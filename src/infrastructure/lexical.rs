@@ -313,12 +313,51 @@ pub(crate) fn fold_lower(text: &str) -> Cow<'_, str> {
 /// [`fold_lower`] plus whether the result keeps the input's byte offsets, so a slice of the result is
 /// the folded form of the same slice of the input. The fold always does — it maps one ideograph to one
 /// ideograph, and every ideograph is three UTF-8 bytes — and lowercasing does when every character
-/// keeps its UTF-8 width, which is what the check proves.
+/// keeps its UTF-8 width.
+///
+/// One detection pass decides what changes: a character that folds, an ASCII uppercase letter, and a
+/// character `lowercase_fast`'s simple paths cannot speak about. Nothing changing means the text is
+/// borrowed, and ASCII-only case changes are width-preserving, so the alignment scan only runs in the
+/// rare full-Unicode build.
 pub(crate) fn fold_lower_offsets(text: &str) -> (Cow<'_, str>, bool) {
-    let folded = han_fold::fold(text);
-    if matches!(lowercase_fast(folded.as_ref()), Cow::Borrowed(_)) {
+    let mut folds = false;
+    let mut ascii_case = false;
+    let mut full_case = false;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_case |= ch.is_ascii_uppercase();
+        } else if is_caseless(ch) {
+            folds |= han_fold::t2s(ch).is_some();
+        } else {
+            full_case = true;
+        }
+    }
+    if !folds && !ascii_case && !full_case {
+        return (Cow::Borrowed(text), true);
+    }
+    let folded = if folds {
+        han_fold::fold(text)
+    } else {
+        Cow::Borrowed(text)
+    };
+    if !ascii_case && !full_case {
+        // The fold is width-preserving, so the result is always aligned.
         return (folded, true);
     }
+    if !full_case {
+        // `lowercase_fast`'s ASCII build: one byte to one byte, so it is width-preserving too.
+        let mut lowered = String::with_capacity(folded.len());
+        for ch in folded.chars() {
+            if ch.is_ascii() {
+                lowered.push(ch.to_ascii_lowercase());
+            } else {
+                lowered.push(ch);
+            }
+        }
+        return (Cow::Owned(lowered), true);
+    }
+    // A character outside the ASCII and caseless ranges makes `lowercase_fast` answer with
+    // `to_lowercase`, which handles the position-dependent mappings (the final sigma) per char.
     let lowered = lowercase_fast(folded.as_ref()).into_owned();
     let aligned = lowered.len() == text.len()
         && lowered

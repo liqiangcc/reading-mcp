@@ -295,6 +295,14 @@ fn collect_content(
         if text.is_empty() {
             continue;
         }
+        let text = if kind == NormalizedBlockKind::ListItem {
+            match ordered_list_ordinal_prefix(element, &text) {
+                Some(prefix) => format!("{prefix}{text}"),
+                None => text,
+            }
+        } else {
+            text
+        };
 
         body_ordinal += 1;
         let block = NativeBodyBlock {
@@ -311,6 +319,122 @@ fn collect_content(
     }
 
     Ok((events, preamble))
+}
+
+/// `<ol>` items get their marker as text: `3. `, `c. `, `III. `, honouring
+/// `<ol start>`, `reversed`, `type` and `<li value>`. `<ul>` items, and items
+/// whose text already opens with the same number, are left alone.
+fn ordered_list_ordinal_prefix(element: ElementRef<'_>, text: &str) -> Option<String> {
+    let list = element.parent().and_then(ElementRef::wrap)?;
+    if !list.value().name().eq_ignore_ascii_case("ol") {
+        return None;
+    }
+    let value = ordered_list_item_value(list, element)?;
+    let label = ordered_list_label(value, list.value().attr("type"));
+    (!text_starts_with_ordinal(text, &label)).then(|| format!("{label}. "))
+}
+
+fn ordered_list_item_value(list: ElementRef<'_>, item: ElementRef<'_>) -> Option<i64> {
+    let reversed = list.value().attr("reversed").is_some();
+    let items = list
+        .children()
+        .filter_map(ElementRef::wrap)
+        .filter(|child| child.value().name().eq_ignore_ascii_case("li"))
+        .collect::<Vec<_>>();
+    let start = list
+        .value()
+        .attr("start")
+        .and_then(|start| start.trim().parse::<i64>().ok());
+    let mut current = start.unwrap_or(if reversed { items.len() as i64 } else { 1 });
+    let step = if reversed { -1 } else { 1 };
+    for child in items {
+        if let Some(value) = child
+            .value()
+            .attr("value")
+            .and_then(|value| value.trim().parse::<i64>().ok())
+        {
+            current = value;
+        }
+        if child.id() == item.id() {
+            return Some(current);
+        }
+        current += step;
+    }
+    None
+}
+
+fn ordered_list_label(value: i64, list_type: Option<&str>) -> String {
+    match list_type {
+        Some("a") if value > 0 => alphabetic_ordinal(value, false),
+        Some("A") if value > 0 => alphabetic_ordinal(value, true),
+        Some("i") => roman_ordinal(value, false).unwrap_or_else(|| value.to_string()),
+        Some("I") => roman_ordinal(value, true).unwrap_or_else(|| value.to_string()),
+        _ => value.to_string(),
+    }
+}
+
+fn alphabetic_ordinal(value: i64, uppercase: bool) -> String {
+    let mut remaining = value;
+    let mut letters = Vec::new();
+    while remaining > 0 {
+        remaining -= 1;
+        letters.push((b'a' + (remaining % 26) as u8) as char);
+        remaining /= 26;
+    }
+    let label = letters.into_iter().rev().collect::<String>();
+    if uppercase {
+        label.to_uppercase()
+    } else {
+        label
+    }
+}
+
+fn roman_ordinal(value: i64, uppercase: bool) -> Option<String> {
+    const PLACES: [(i64, &str); 13] = [
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    if !(1..=3999).contains(&value) {
+        return None;
+    }
+    let mut remaining = value;
+    let mut label = String::new();
+    for (amount, glyph) in PLACES {
+        while remaining >= amount {
+            label.push_str(glyph);
+            remaining -= amount;
+        }
+    }
+    Some(if uppercase {
+        label.to_uppercase()
+    } else {
+        label
+    })
+}
+
+fn text_starts_with_ordinal(text: &str, label: &str) -> bool {
+    let Some(rest) = text.strip_prefix(label) else {
+        return false;
+    };
+    let mut rest = rest.chars();
+    match rest.next() {
+        None => true,
+        // `1.5` is a decimal number, not an item whose own text is `1.`.
+        Some('.' | '\u{ff0e}') => !rest.next().is_some_and(|next| next.is_ascii_digit()),
+        Some('\u{3001}' | ')' | '\u{ff09}' | ':' | '\u{ff1a}') => true,
+        Some(next) => next.is_whitespace(),
+    }
 }
 
 fn has_native_body_block_ancestor(element: ElementRef<'_>) -> bool {

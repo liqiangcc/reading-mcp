@@ -25,9 +25,7 @@ use rmcp::transport::TokioChildProcess;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
-
+use super::v2_mcp;
 use v2_mcp::{call, payload, server_command};
 
 // ------------------------------------------------------------------------------------------------

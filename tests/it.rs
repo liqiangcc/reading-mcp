@@ -157,6 +157,12 @@ mod pdf7a_date_and_tables;
 #[path = "pdf7c_glue_rules.rs"]
 mod pdf7c_glue_rules;
 
+#[path = "pdf7d_references_block.rs"]
+mod pdf7d_references_block;
+
+#[path = "pdf7e_guard_document_names.rs"]
+mod pdf7e_guard_document_names;
+
 #[path = "pdf_abstract_front_matter.rs"]
 mod pdf_abstract_front_matter;
 
@@ -225,6 +231,9 @@ mod search_locator;
 
 #[path = "search_prewarm.rs"]
 mod search_prewarm;
+
+#[path = "search_prewarm_after_open.rs"]
+mod search_prewarm_after_open;
 
 #[path = "search_scan_cache.rs"]
 mod search_scan_cache;

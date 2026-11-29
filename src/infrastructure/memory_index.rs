@@ -99,6 +99,7 @@ impl SearchIndex for InMemorySearchIndex {
             return Ok(LexicalScanResult {
                 hits: vec![],
                 total: 0,
+                relaxed: false,
             });
         }
 
@@ -123,7 +124,9 @@ impl SearchIndex for InMemorySearchIndex {
             .collect::<Vec<_>>();
         // Strict all-token match is authoritative. Only when it yields nothing
         // on a multi-token query do we fall back to a deterministic any-token
-        // (OR) ranking; single-token queries are never relaxed.
+        // (OR) ranking; single-token queries are never relaxed. The result then says so: the
+        // caller must know some query tokens never matched.
+        let mut relaxed = false;
         if scored.is_empty() && lexical.token_count() > 1 {
             scored = candidates
                 .iter()
@@ -131,6 +134,7 @@ impl SearchIndex for InMemorySearchIndex {
                     relaxed_score_candidate(candidate, &lexical).map(|score| (candidate, score))
                 })
                 .collect::<Vec<_>>();
+            relaxed = true;
         }
         // Every matching unit counts: a sentence, a paragraph no sentence belongs to, or a
         // section title. A prose paragraph is already counted by its sentences.
@@ -166,6 +170,10 @@ impl SearchIndex for InMemorySearchIndex {
                 .collect()
         };
         hits.shrink_to_fit();
-        Ok(LexicalScanResult { hits, total })
+        Ok(LexicalScanResult {
+            hits,
+            total,
+            relaxed,
+        })
     }
 }

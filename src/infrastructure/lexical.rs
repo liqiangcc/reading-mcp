@@ -216,6 +216,45 @@ fn push_candidate(
     Ok(())
 }
 
+/// The ASCII character a fullwidth Latin letter, digit or punctuation mark `U+FF01..=U+FF5E` folds
+/// to, or `None` for anything else. Fullwidth width folding happens inside [`fold_lower`], before
+/// lowercasing and tokenizing, so `ＭｙＳＱＬ` and `MySQL` are the same token.
+pub(crate) fn width_fold(ch: char) -> Option<char> {
+    let code = ch as u32;
+    if (0xFF01..=0xFF5E).contains(&code) {
+        char::from_u32(code - 0xFEE0)
+    } else {
+        None
+    }
+}
+
+/// The phrase form of a matchable text: the width-folded, script-folded, lowercase form minus every
+/// whitespace and punctuation character. Curly and straight quotes and every dash are punctuation,
+/// so they are folded away with the rest; comparing queries and units on this form makes a phrase
+/// match across a stray space, a doubled space, a tab or a different quote style.
+///
+/// `lowered` must already be [`fold_lower`]ed: compaction strips, it does not fold.
+pub(crate) fn compact_lower(lowered: &str) -> Cow<'_, str> {
+    if !lowered.chars().any(is_compacted_away) {
+        return Cow::Borrowed(lowered);
+    }
+    Cow::Owned(
+        lowered
+            .chars()
+            .filter(|ch| !is_compacted_away(*ch))
+            .collect(),
+    )
+}
+
+/// What compaction removes: whitespace (including the non-breaking space, which normalization
+/// treats as a space) and Unicode punctuation — every quote, dash and comma style among them, so
+/// folding those styles is exactly the stripping. The exact whitespace and punctuation set never
+/// carries meaning in a phrase comparison.
+fn is_compacted_away(ch: char) -> bool {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+    ch.is_whitespace() || ch.general_category_group() == GeneralCategoryGroup::Punctuation
+}
+
 pub(crate) fn tokenize(value: &str) -> Vec<String> {
     let normalized = fold_lower(value);
     let mut output = Vec::new();
@@ -336,31 +375,56 @@ pub(crate) fn fold_lower(text: &str) -> Cow<'_, str> {
 /// rare full-Unicode build.
 pub(crate) fn fold_lower_offsets(text: &str) -> (Cow<'_, str>, bool) {
     let mut folds = false;
+    let mut width = false;
     let mut ascii_case = false;
     let mut full_case = false;
     for ch in text.chars() {
         if ch.is_ascii() {
             ascii_case |= ch.is_ascii_uppercase();
+        } else if width_fold(ch).is_some() {
+            width = true;
+            // A fullwidth uppercase letter folds to ASCII uppercase, which the case pass must
+            // still lowercase; a fullwidth lowercase letter folds to an already lowercase ASCII.
+            ascii_case |= matches!(ch as u32, 0xFF21..=0xFF3A);
         } else if is_caseless(ch) {
             folds |= han_fold::t2s(ch).is_some();
         } else {
             full_case = true;
         }
     }
-    if !folds && !ascii_case && !full_case {
+    if !folds && !width && !ascii_case && !full_case {
         return (Cow::Borrowed(text), true);
     }
-    let folded = if folds {
-        han_fold::fold(text)
+    // Width folding comes first, so a fullwidth letter's case is decided as ASCII. A fullwidth
+    // character is three UTF-8 bytes and its ASCII target is one, so the fold breaks the byte
+    // alignment exactly when it applies.
+    let mut folded = String::with_capacity(text.len());
+    if width {
+        let mut last = 0usize;
+        for (offset, ch) in text.char_indices() {
+            if let Some(ascii) = width_fold(ch) {
+                folded.push_str(&text[last..offset]);
+                folded.push(ascii);
+                last = offset + ch.len_utf8();
+            }
+        }
+        folded.push_str(&text[last..]);
+        if folds {
+            folded = han_fold::fold(&folded).into_owned();
+        }
+    } else if folds {
+        folded = han_fold::fold(text).into_owned();
     } else {
-        Cow::Borrowed(text)
-    };
+        folded = text.to_string();
+    }
     if !ascii_case && !full_case {
-        // The fold is width-preserving, so the result is always aligned.
-        return (folded, true);
+        // The folds are the only change and both keep every character's UTF-8 width unless the
+        // width fold applied.
+        return (Cow::Owned(folded), !width);
     }
     if !full_case {
-        // `lowercase_fast`'s ASCII build: one byte to one byte, so it is width-preserving too.
+        // `lowercase_fast`'s ASCII build: one byte to one byte, so it keeps the alignment the
+        // width fold left it.
         let mut lowered = String::with_capacity(folded.len());
         for ch in folded.chars() {
             if ch.is_ascii() {
@@ -369,12 +433,13 @@ pub(crate) fn fold_lower_offsets(text: &str) -> (Cow<'_, str>, bool) {
                 lowered.push(ch);
             }
         }
-        return (Cow::Owned(lowered), true);
+        return (Cow::Owned(lowered), !width);
     }
     // A character outside the ASCII and caseless ranges makes `lowercase_fast` answer with
     // `to_lowercase`, which handles the position-dependent mappings (the final sigma) per char.
     let lowered = lowercase_fast(folded.as_ref()).into_owned();
-    let aligned = lowered.len() == text.len()
+    let aligned = !width
+        && lowered.len() == text.len()
         && lowered
             .chars()
             .zip(text.chars())
@@ -383,7 +448,8 @@ pub(crate) fn fold_lower_offsets(text: &str) -> (Cow<'_, str>, bool) {
 }
 
 /// Characters that `to_lowercase` always returns unchanged: CJK scripts and the punctuation ranges
-/// around them. Fullwidth Latin letters are deliberately absent, since they lowercase to ASCII.
+/// around them. The fullwidth letters and digits of `U+FF21..=U+FF5A` are deliberately absent:
+/// they fold to ASCII before lowercasing, so they never reach this test.
 fn is_caseless(ch: char) -> bool {
     is_cjk(ch)
         || matches!(
@@ -397,6 +463,13 @@ fn is_caseless(ch: char) -> bool {
 pub(crate) struct LexicalQuery {
     /// `fold_lower(query)`; the phrase bonus compares candidates against it.
     pub(crate) raw_lowered: String,
+    /// `compact_lower(raw_lowered)`: the form the phrase test compares, with whitespace and
+    /// punctuation stripped, so a phrase matches across spaces, width and quote style.
+    compact: String,
+    /// Whether `compact` differs from `raw_lowered`, i.e. the query holds whitespace or punctuation
+    /// the phrase test must compact away. When it does not, the raw containment test already
+    /// answers the compact one, and no text is compacted for the phrase test at all.
+    needs_compact: bool,
     /// The other spelling of `raw_lowered` when the whole query is an entry of the phrase table
     /// (`資訊`/`信息`): a text that holds it holds the query, in every token.
     variants: Vec<&'static str>,
@@ -423,6 +496,8 @@ impl LexicalQuery {
             return None;
         }
         let raw_lowered = fold_lower(query).into_owned();
+        let compact = compact_lower(&raw_lowered).into_owned();
+        let needs_compact = compact != raw_lowered;
         let variants = han_fold::phrase_variant(&raw_lowered)
             .into_iter()
             .collect::<Vec<_>>();
@@ -451,6 +526,8 @@ impl LexicalQuery {
         prefilter.sort_by_key(|token| std::cmp::Reverse(token.chars().count()));
         Some(Self {
             raw_lowered,
+            compact,
+            needs_compact,
             variants,
             tokens,
             cjk,
@@ -471,9 +548,28 @@ impl LexicalQuery {
     }
 
     /// The index of the token equal to `raw_lowered`, if any: `strict_match` contains-tests that very
-    /// token, so the phrase bonus of a strict match is known without searching again.
+    /// token, so the phrase bonus of a strict match is known without searching again — but only
+    /// when compaction strips nothing, since the phrase test compares the compacted forms and a
+    /// token is never compacted. `None` when compaction is involved or no token equals the query.
     pub(crate) fn phrase_is_token(&self) -> Option<usize> {
+        if self.needs_compact {
+            return None;
+        }
         self.phrase_is_token
+    }
+
+    /// Whether the lowered text holds the query phrase: the compacted query inside the compacted
+    /// text. The raw containment test is a strict subset of the compact one — compaction only ever
+    /// strips characters — so it is tried first, and compaction only runs for a query that strips
+    /// anything at all. A whole-query phrase-table variant counts as the phrase too.
+    pub(crate) fn phrase_in(&self, lowered: &str) -> bool {
+        if lowered.contains(self.raw_lowered.as_str()) || self.contains_variant(lowered) {
+            return true;
+        }
+        if !self.needs_compact {
+            return false;
+        }
+        compact_lower(lowered).contains(self.compact.as_str())
     }
 
     /// Whether `container` holds the other spelling of a whole-query phrase variant.
@@ -573,10 +669,7 @@ impl LexicalQuery {
     /// A query that folds a sigma always counts the phrase, because `to_lowercase` maps `Σ` by
     /// position: a unit slice can hold the phrase where the container it was cut from does not.
     pub(crate) fn container_bound(&self, lowered_container: &str, contained_tokens: usize) -> f32 {
-        let phrase = if self.fold
-            || lowered_container.contains(self.raw_lowered.as_str())
-            || self.contains_variant(lowered_container)
-        {
+        let phrase = if self.fold || self.phrase_in(lowered_container) {
             4.0
         } else {
             0.0
@@ -596,6 +689,9 @@ impl LexicalQuery {
 
 /// The one lexical score formula: an exact phrase match, the matched token count and the kind bonus.
 /// `lowered_text` must be `lowercase_fast(text)` and `raw_lowered_query` `query.to_lowercase()`.
+/// Tests only: the scan paths score with [`score_with_query`], which reuses the query's compacted
+/// form instead of compacting the query once per unit.
+#[cfg(test)]
 pub(crate) fn score_lowered(
     lowered_text: &str,
     raw_lowered_query: &str,
@@ -607,6 +703,8 @@ pub(crate) fn score_lowered(
 
 /// [`score_lowered`] with the phrase check possibly already answered by the match that produced the
 /// hit: `Some(true)` when a `strict_match` contains-tested `raw_lowered_query` itself.
+/// Tests only, like [`score_lowered`].
+#[cfg(test)]
 pub(crate) fn score_lowered_with_phrase(
     lowered_text: &str,
     raw_lowered_query: &str,
@@ -620,8 +718,34 @@ pub(crate) fn score_lowered_with_phrase(
             lowered_text.contains(raw_lowered_query)
                 || han_fold::phrase_variant(raw_lowered_query)
                     .is_some_and(|variant| lowered_text.contains(variant))
+                || {
+                    // The phrase test compares compacted forms: whitespace and punctuation stripped.
+                    // Compaction only ever strips, so the raw containment test above is the fast
+                    // path, and a query that strips nothing cannot compact-match anything more.
+                    let compacted_query = compact_lower(raw_lowered_query);
+                    compacted_query != raw_lowered_query
+                        && compact_lower(lowered_text).contains(compacted_query.as_ref())
+                }
         }
     };
+    score_parts(phrase_matched, kind, matched)
+}
+
+/// The score of a hit whose query is known: the phrase test is [`LexicalQuery::phrase_in`] unless
+/// the match already answered it, so the query's compacted form is computed once per query rather
+/// than once per unit.
+pub(crate) fn score_with_query(
+    query: &LexicalQuery,
+    lowered_text: &str,
+    kind: SearchHitKind,
+    matched: usize,
+    phrase_known: Option<bool>,
+) -> f32 {
+    let phrase_matched = phrase_known.unwrap_or_else(|| query.phrase_in(lowered_text));
+    score_parts(phrase_matched, kind, matched)
+}
+
+fn score_parts(phrase_matched: bool, kind: SearchHitKind, matched: usize) -> f32 {
     let phrase_bonus = if phrase_matched { 4.0 } else { 0.0 };
     let kind_bonus = match kind {
         SearchHitKind::Sentence => 1.0,
@@ -797,13 +921,7 @@ fn scored(
     query: &LexicalQuery,
     lowered: &str,
 ) -> f32 {
-    score_lowered_with_phrase(
-        lowered,
-        &query.raw_lowered,
-        candidate.candidate_kind,
-        matched,
-        None,
-    )
+    score_with_query(query, lowered, candidate.candidate_kind, matched, None)
 }
 
 /// Bounded snippet centered on the earliest query-token match. Snippets are
@@ -853,9 +971,9 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        LexicalQuery, MAX_SNIPPET_CHARS, ParagraphPrefilters, fold_lower, fold_lower_offsets,
-        is_caseless, lowercase_fast, match_snippet, score_lowered, score_lowered_with_phrase,
-        tokenize,
+        LexicalQuery, MAX_SNIPPET_CHARS, ParagraphPrefilters, compact_lower, fold_lower,
+        fold_lower_offsets, is_caseless, lowercase_fast, match_snippet, score_lowered,
+        score_lowered_with_phrase, score_with_query, tokenize,
     };
     use crate::application::ports::SearchHitKind;
     use crate::domain::{NormalizedTextIndex, NormalizedTextRange};
@@ -1071,7 +1189,7 @@ mod tests {
         ];
         for (text, query) in samples {
             let query = LexicalQuery::new(query).expect("query tokens");
-            let lowered = lowercase_fast(text);
+            let lowered = fold_lower(text);
             let tokens = tokenize(text).into_iter().collect::<HashSet<_>>();
             let expected_strict = query.tokens.iter().all(|token| tokens.contains(token));
             let expected_matched = query
@@ -1095,7 +1213,7 @@ mod tests {
     #[test]
     fn prefilters_never_reject_a_containing_slice() {
         let container = "ΟΔΟΣ.ΟΔΟΣ rest of the paragraph";
-        let lowered = lowercase_fast(container);
+        let lowered = fold_lower(container);
         let query = LexicalQuery::new("οδος").expect("query");
         assert!(query.may_contain_all(&lowered));
         assert!(query.may_contain_any(&lowered));
@@ -1145,7 +1263,7 @@ mod tests {
                 continue;
             }
             cjk_samples += 1;
-            let lowered = lowercase_fast(text);
+            let lowered = fold_lower(text);
             let prefilter = query.may_contain_all(&lowered);
             let general = if query.strict_match(text, &lowered) {
                 Some(score_lowered(
@@ -1199,7 +1317,7 @@ mod tests {
         let mut checked = 0usize;
         for (text, raw_query) in samples {
             let query = LexicalQuery::new(raw_query).expect("query tokens");
-            let lowered = lowercase_fast(text);
+            let lowered = fold_lower(text);
             let bound = query.container_bound(&lowered, query.contained_token_count(&lowered));
             let boundaries: Vec<usize> = text
                 .char_indices()
@@ -1209,7 +1327,7 @@ mod tests {
             for start in 0..boundaries.len() - 1 {
                 for end in start + 1..boundaries.len().min(start + 6) {
                     let slice = &text[boundaries[start]..boundaries[end]];
-                    let slice_lowered = lowercase_fast(slice);
+                    let slice_lowered = fold_lower(slice);
                     for kind in [SearchHitKind::Sentence, SearchHitKind::Paragraph] {
                         let matched = query.relaxed_count(slice, &slice_lowered);
                         if matched > 0 {
@@ -1255,7 +1373,7 @@ mod tests {
             if query.phrase_is_token().is_none() {
                 continue;
             }
-            let lowered = lowercase_fast(text);
+            let lowered = fold_lower(text);
             if !query.strict_match(text, &lowered) {
                 continue;
             }
@@ -1346,6 +1464,120 @@ mod tests {
         }
         assert_eq!(unordered.get(2, 3), None);
     }
+    /// Width folding is part of the match form: a fullwidth Latin query is the ASCII word.
+    #[test]
+    fn tokenize_width_folds_fullwidth_latin_and_digits() {
+        let tokens = tokenize("ＭｙＳＱＬ ｖ２ １９７０年");
+        for expected in ["mysql", "v2", "1970"] {
+            assert!(tokens.iter().any(|token| token == expected), "{expected}");
+        }
+        assert!(!tokens.iter().any(|token| token == "ｍｙｓｑｌ"));
+        // Halfwidth and fullwidth forms tokenize the same, so either query matches either text.
+        let query = LexicalQuery::new("ＭｙＳＱＬ").expect("query tokens");
+        let text = "MySQL keeps the index in memory.";
+        let lowered = fold_lower(text);
+        assert!(query.strict_match(text, &lowered));
+        assert_eq!(fold_lower("ＭｙＳＱＬ").as_ref(), "mysql");
+        assert_eq!(fold_lower("ｍｙｓｑｌ").as_ref(), "mysql");
+        assert_eq!(fold_lower("１９７０年").as_ref(), "1970年");
+    }
+
+    /// The phrase test compares compacted forms: whitespace, punctuation, quote and dash style
+    /// stripped, so the variant forms of one phrase all match it exactly.
+    #[test]
+    fn the_phrase_test_matches_across_spaces_width_and_quote_style() {
+        // The book's sentence uses a curly quote, a single space and an em dash.
+        let text = "他指着那块\u{201C}粉板\u{201D}说，MySQL 索引——内核都讲了。";
+        let lowered = fold_lower(text);
+        for query in [
+            // A straight quote against the text's curly one.
+            "\"粉板\"",
+            // No quotes at all.
+            "粉板",
+            // An extra, doubled, tabbed or newline space inside the phrase.
+            "MySQL  索引",
+            "MySQL\t索引",
+            "MySQL\n索引",
+            // A fullwidth Latin word and fullwidth digits.
+            "ＭｙＳＱＬ 索引",
+            // Two hyphens or a spaced hyphen against the em dash.
+            "--内核",
+            "- 内核",
+        ] {
+            let query = LexicalQuery::new(query).expect("query tokens");
+            assert!(
+                query.phrase_in(&lowered),
+                "the phrase {raw:?} must match in {text:?}",
+                raw = query.raw_lowered
+            );
+            assert!(
+                query.strict_match(text, &lowered),
+                "every token of {raw:?} must match in {text:?}",
+                raw = query.raw_lowered
+            );
+            assert_eq!(
+                score_with_query(
+                    &query,
+                    &lowered,
+                    SearchHitKind::Sentence,
+                    query.token_count(),
+                    None,
+                ),
+                4.0 + query.token_count() as f32 + 1.0,
+                "the phrase bonus applies to {raw:?}",
+                raw = query.raw_lowered
+            );
+        }
+        // A query that is not the text's phrase still does not phrase-match.
+        let query = LexicalQuery::new("索引 MySQL").expect("query tokens");
+        assert!(
+            query.strict_match(text, &lowered),
+            "both tokens are present"
+        );
+        assert!(
+            !query.phrase_in(&lowered),
+            "the tokens in another order are not the phrase"
+        );
+    }
+
+    /// Compaction only strips: a query with nothing to strip is answered by the raw containment
+    /// test, and a text that holds the raw form always compact-matches.
+    #[test]
+    fn compaction_is_exactly_the_stripping_of_whitespace_and_punctuation() {
+        assert_eq!(compact_lower("mysql索引").as_ref(), "mysql索引");
+        assert_eq!(
+            compact_lower(&"MySQL  索引".to_lowercase()).as_ref(),
+            "mysql索引"
+        );
+        assert_eq!(
+            compact_lower(fold_lower("“粉板” ——内核").as_ref()).as_ref(),
+            "粉板内核"
+        );
+        // NBSP and ideographic space are whitespace and go too.
+        assert_eq!(compact_lower("mysql\u{00A0}select").as_ref(), "mysqlselect");
+        assert_eq!(compact_lower("索引\u{3000}内核").as_ref(), "索引内核");
+        // No stripped character means the compacted form is the input.
+        for query in ["索引", "mysql", "b+树"] {
+            let query = LexicalQuery::new(query).expect("query tokens");
+            let text = "B+树和mysql索引都在这里。";
+            let lowered = fold_lower(text);
+            assert_eq!(
+                query.phrase_in(&lowered),
+                lowered.contains(query.raw_lowered.as_str())
+            );
+        }
+    }
+
+    /// Width folding breaks the byte alignment of the fold, so slices of a fullwidth-holding
+    /// section are folded one at a time.
+    #[test]
+    fn width_folding_drops_the_byte_alignment() {
+        assert!(fold_lower_offsets("全部小写的文本").1);
+        assert!(!fold_lower_offsets("ＭｙＳＱＬ 数据库").1);
+        assert!(!fold_lower_offsets("１２３").1);
+        assert_eq!(fold_lower("ＱＱ 浏览器").as_ref(), "qq 浏览器");
+    }
+
     #[test]
     fn match_snippet_centers_window_on_late_match() {
         let text = format!("{}{}", "padding ".repeat(80), "needle term appears late");

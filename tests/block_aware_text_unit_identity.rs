@@ -37,7 +37,7 @@ async fn native_block_v1_evidence_drives_v2_paragraph_and_sentence_policy() {
         .try_paragraph_text_units()
         .expect("valid native block evidence");
     assert_eq!(TEXT_SEGMENTATION_VERSION, "text-segmentation/v4");
-    assert_eq!(paragraphs.units.len(), 5);
+    assert_eq!(paragraphs.units.len(), 6);
     assert_eq!(
         paragraphs
             .units
@@ -46,7 +46,8 @@ async fn native_block_v1_evidence_drives_v2_paragraph_and_sentence_policy() {
             .collect::<Vec<_>>(),
         vec![
             "First. Second.",
-            "Quote one.Quote two.",
+            "Quote one.",
+            "Quote two.",
             "Item one. Item two.",
             "code. next.",
             "A. B.",
@@ -74,6 +75,10 @@ async fn native_block_v1_evidence_drives_v2_paragraph_and_sentence_policy() {
             (
                 ParagraphContentClass::NativeParagraph,
                 SentenceEligibility::Eligible,
+            ),
+            (
+                ParagraphContentClass::BlockQuote,
+                SentenceEligibility::CoarseParagraphOnly,
             ),
             (
                 ParagraphContentClass::BlockQuote,
@@ -125,11 +130,11 @@ async fn sentence_enumeration_preserves_flat_structural_and_non_prose_blocks_coa
     .await
     .expect("preserve-source enumeration");
 
-    assert_eq!(preserved.items.len(), 6);
+    assert_eq!(preserved.items.len(), 7);
     assert_eq!(preserved.coverage.sentence_eligible_paragraphs, 1);
-    assert_eq!(preserved.coverage.coarse_structural_paragraphs, 2);
+    assert_eq!(preserved.coverage.coarse_structural_paragraphs, 3);
     assert_eq!(preserved.coverage.non_prose_paragraphs, 2);
-    assert_eq!(preserved.coverage.coarse_structural_items, 2);
+    assert_eq!(preserved.coverage.coarse_structural_items, 3);
     assert_eq!(preserved.coverage.coarse_non_prose_items, 2);
     assert!(preserved.coverage.source_complete);
     assert!(preserved.section_complete);
@@ -140,6 +145,7 @@ async fn sentence_enumeration_preserves_flat_structural_and_non_prose_blocks_coa
             .filter_map(|item| item.degradation.as_deref())
             .collect::<Vec<_>>(),
         vec![
+            "flat_native_container_no_nested_textunit_evidence",
             "flat_native_container_no_nested_textunit_evidence",
             "flat_native_container_no_nested_textunit_evidence",
             "requested_sentence_but_non_prose_is_paragraph_only",
@@ -158,7 +164,7 @@ async fn sentence_enumeration_preserves_flat_structural_and_non_prose_blocks_coa
     .await
     .expect("eligible-only enumeration");
     assert_eq!(eligible.items.len(), 2);
-    assert_eq!(eligible.coverage.intentionally_skipped, 4);
+    assert_eq!(eligible.coverage.intentionally_skipped, 5);
     assert!(!eligible.coverage.source_complete);
     assert!(!eligible.section_complete);
 }

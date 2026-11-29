@@ -15,7 +15,16 @@ What is compared
     module is not a difference;
   * blank lines, ``use`` statements, ``pub use``/``pub(crate) use`` re-exports
     and ``mod`` declarations are dropped: a split has to add exactly those, and
-    they carry no logic.
+    they carry no logic;
+  * a base line may also be matched by a contiguous run of head lines whose
+    whitespace differs only: a visibility prefix pushes a long signature past
+    the column limit, and rustfmt then re-wraps it. The tokens and their order
+    must still be identical, so this accepts a re-wrap and nothing else.
+
+The base may already be a directory: when ``src/infrastructure/sqlite/`` exists
+at the base revision, every file under it is the base, so a later split of the
+same directory is compared against the whole of it, not against ``mod.rs``
+alone. Otherwise the single ``--old-file`` is the base.
 
 Everything else is compared as a multiset of lines, so a line that appears
 twice in the base has to appear twice in the head.
@@ -95,6 +104,54 @@ def lines_of(text: str) -> list[str]:
     return out
 
 
+def normalise(text: str) -> str:
+    """A line with its whitespace and rustfmt's trailing comma removed."""
+    return "".join(text.split()).replace(",)", ")")
+
+
+def match_rewraps(removed, ordered, max_run=6):
+    """Match a base line against a run of head lines that differ only in whitespace.
+
+    A visibility prefix on a moved item pushes a long signature past the column
+    limit, and rustfmt re-wraps it. The tokens and their order are identical, so
+    the only difference is where the line breaks fall. A run has to be
+    contiguous in the file, and its lines joined without whitespace have to
+    equal the base line without whitespace; anything else stays a difference.
+    A trailing comma before the closing parenthesis is ignored too, because
+    rustfmt adds one to the re-wrapped parameter list.
+    """
+    matched = []
+    taken_base = collections.Counter()
+    taken_head = collections.Counter()
+    remaining = collections.Counter(removed)
+    for path, seq in ordered.items():
+        index = 0
+        while index < len(seq):
+            hit = None
+            for length in range(2, max_run + 1):
+                run = seq[index:index + length]
+                if len(run) < length:
+                    break
+                joined = normalise("".join("".join(part.split()) for part in run))
+                for line, count in remaining.items():
+                    if count > 0 and normalise("".join(line.split())) == joined:
+                        hit = (line, run, length)
+                        break
+                if hit:
+                    break
+            if hit is None:
+                index += 1
+                continue
+            line, run, length = hit
+            remaining[line] -= 1
+            taken_base[line] += 1
+            for part in run:
+                taken_head[part] += 1
+            matched.append((path, index + 1, length, line))
+            index += length
+    return matched, taken_base, taken_head
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Check that a module split of the store was a pure move."
@@ -125,8 +182,10 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    base_text = read_blob(args.base, args.old_file)
-    if base_text is None:
+    base_paths = head_module_files(args.base) or [args.old_file]
+    base_texts = [(path, read_blob(args.base, path)) for path in base_paths]
+    base_texts = [(path, blob) for path, blob in base_texts if blob is not None]
+    if not base_texts:
         sys.stderr.write(f"{args.old_file} does not exist at {args.base}\n")
         return 2
 
@@ -137,18 +196,27 @@ def main() -> int:
 
     head_text = []
     per_file = {}
+    ordered = {}
     for path in head_files:
         blob = read_blob(args.head, path)
         if blob is not None:
             head_text.append(blob)
             per_file[path] = collections.Counter(lines_of(blob))
+            ordered[path] = lines_of(blob)
     head_joined = "\n".join(head_text)
 
-    base_lines = collections.Counter(lines_of(base_text))
+    base_lines = collections.Counter()
+    base_per_file = {}
+    for path, blob in base_texts:
+        base_per_file[path] = collections.Counter(lines_of(blob))
+        base_lines.update(base_per_file[path])
     head_lines = collections.Counter(lines_of(head_joined))
 
     removed = base_lines - head_lines
     added = head_lines - base_lines
+    rewrapped, rewrap_base, rewrap_head = match_rewraps(removed, ordered)
+    removed -= rewrap_base
+    added -= rewrap_head
     removed_count = sum(removed.values())
     added_count = sum(added.values())
 
@@ -162,16 +230,36 @@ def main() -> int:
         old_module = module_dir + "/" + args.old_file.rsplit("/", 1)[-1]
     old_module_lines = per_file.get(old_module, collections.Counter())
     moved = base_lines - old_module_lines
+    moved -= rewrap_base
     moved_count = sum(moved.values())
-    holder = [path for path, lines in per_file.items() if path != old_module and moved - lines == collections.Counter()]
+    elsewhere = {path: lines for path, lines in per_file.items() if path != old_module}
+    # The files that took the move: the modules the split created, or the one
+    # existing file that holds all of it when the move went into one.
+    holder = sorted(path for path in elsewhere if path not in base_per_file)
+    if not holder:
+        holder = [path for path, lines in elsewhere.items()
+                  if moved - lines == collections.Counter()]
 
-    print(f"base {args.base} ({rev_parse(args.base)}): {args.old_file}, "
-          f"{sum(base_lines.values())} code lines")
+    if len(base_texts) == 1 and base_texts[0][0] == args.old_file:
+        print(f"base {args.base} ({rev_parse(args.base)}): {args.old_file}, "
+              f"{sum(base_lines.values())} code lines")
+    else:
+        print(f"base {args.base} ({rev_parse(args.base)}): {len(base_texts)} file(s) "
+              f"under {args.module_dir}, {sum(base_lines.values())} code lines")
+        for path, _ in base_texts:
+            print(f"  {path}: {sum(base_per_file[path].values())} code lines")
     print(f"head {args.head} ({rev_parse(args.head)}): {len(head_files)} file(s), "
           f"{sum(head_lines.values())} code lines")
     for path in head_files:
         print(f"  {path}: {sum(per_file[path].values())} code lines")
     print()
+
+    if rewrapped:
+        print(f"re-wrapped by the move's visibility edit (whitespace only, same tokens): "
+              f"{len(rewrapped)} line(s)")
+        for path, start, length, line in rewrapped[: args.show]:
+            print(f"  {path}:{start}-{start + length - 1} = {line}")
+        print()
 
     if removed_count:
         print(f"FAIL: {removed_count} line(s) of the base file are missing from the "
@@ -193,7 +281,14 @@ def main() -> int:
         print("NOT a pure move")
         return 1
 
-    print(f"removed from {old_module}: {moved_count} code lines")
+    if len(holder) == 1:
+        print(f"removed from {old_module}: {moved_count} code lines")
+    else:
+        # Several modules took the move, so the multiset difference against
+        # mod.rs over-counts lines such as `}`; what moved is what they hold.
+        moved_count = sum(sum(per_file[path].values()) for path in holder)
+        print(f"moved out of {old_module} into {len(holder)} modules: "
+              f"{moved_count} code lines")
     print(f"all of them reappear verbatim in: {', '.join(holder) or 'no single file'}")
     print(f"added code lines: {added_count}")
     print("ignored by the comparison: indentation, blank lines, "

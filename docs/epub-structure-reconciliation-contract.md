@@ -118,13 +118,34 @@ If a navigation parent would violate source ordering, reconciliation keeps the s
 navigation_parent_conflicts_source_order
 ```
 
-If a navigation parent/ancestor cannot be mapped to a canonical Section boundary, source heading parentage remains and the degradation is explicit:
+If a navigation parent/ancestor cannot be mapped to a canonical Section boundary, source heading parentage remains and the degradation is explicit, with the count of affected nodes in the message:
 
 ```text
 navigation_parent_unmapped
 ```
 
 After successful navigation reparenting, `Section.location.section_path` and `Section.level` are recomputed from the final canonical tree. Original heading title/level remain available in structure provenance facts.
+
+## 6a. In-chapter headings nest under the chapter the navigation names
+
+Navigation hardly ever names every heading of a chapter. A navigation-unmapped Section that is a file-local root (no XHTML heading parent of its own — deeper headings already follow their nearest heading parent, which the adoption carries along) and shares its spine document with a navigation-owned Section is adopted by the nearest preceding navigation-owned file-local root of that document: the chapter its text belongs to. Headings that precede the chapter in the same document (front matter) and headings in documents the navigation never names are not adopted. The count is reported as:
+
+```text
+unmapped_in_chapter_sections_nested
+```
+
+## 6b. Backward-pointing container targets are re-anchored, never hijacking
+
+A navigation node with children is a container (a volume, a part, a chapter with subsections). Publishers routinely give a volume/part container a bogus target — the volume title page never got an anchor, so the href points at whatever was convenient, sometimes an anchor deep inside the *previous* volume's content. A container whose target maps to content the navigation has already passed (an earlier node outside its subtree targets content at or after it) is backward-pointing. Resolving it verbatim would retitle the mis-anchored Section — a numbered subsection would appear in the outline under the volume's name.
+
+Such a container is re-anchored to the first Section of the earliest wholly navigation-unmapped spine document immediately before the container's own subtree content: the volume front matter, which is exactly what the label names. A document only partly inside that unmapped run is real content of the preceding part of the book and is never entered. When no such document exists, the container keeps its structural ownership (its subtree's parentage still depends on it) but its label is **not** applied: the Section keeps its source heading title.
+
+```text
+navigation_container_target_reanchored
+navigation_container_backward_target
+```
+
+The container's own target Section — backward or not — remains exactly one canonical Section; no wrapper Section is created.
 
 ## 7. Structural provenance
 

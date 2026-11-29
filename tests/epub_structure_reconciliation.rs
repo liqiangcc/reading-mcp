@@ -166,6 +166,341 @@ async fn a_navigation_label_wins_over_the_file_stem_on_a_headingless_page() {
     );
 }
 
+#[tokio::test]
+async fn in_chapter_headings_nest_under_the_chapter_the_navigation_names() {
+    // The B1/B3 shape: one spine document per column, `<h1>` for the chapter title and for every
+    // in-article heading, and an NCX that names only the chapter. Without nesting the in-chapter
+    // headings sit beside the chapter as top-level siblings.
+    let document = parse(build_flat_column_fixture()).await;
+
+    assert_eq!(document.root_sections.len(), 1);
+    let chapter = &document.root_sections[0];
+    assert_eq!(chapter.title, "Publisher Column");
+    assert_eq!(chapter.level, 1);
+    assert_eq!(chapter.children.len(), 3);
+    let child_titles = chapter
+        .children
+        .iter()
+        .map(|child| child.title.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        child_titles,
+        vec!["Alpha Craft", "Alpha Growth", "Alpha Notes"]
+    );
+    assert!(chapter.children.iter().all(|child| child.level == 2));
+    assert!(
+        chapter
+            .children
+            .iter()
+            .all(|child| child.parent_id.as_ref() == Some(&chapter.id))
+    );
+    assert_eq!(
+        chapter.children[0].location.section_path,
+        vec!["Publisher Column", "Alpha Craft"]
+    );
+
+    let structure = structure_map(&document);
+    assert!(
+        structure["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(
+                |diagnostic| diagnostic["code"] == "unmapped_in_chapter_sections_nested"
+                    && diagnostic["message"]
+                        .as_str()
+                        .expect("message")
+                        .contains('3')
+            ),
+        "the nesting counter must be visible: {structure}"
+    );
+}
+
+#[tokio::test]
+async fn headings_before_the_chapter_and_in_other_files_stay_outside_it() {
+    // Negative case for the nesting: a heading that precedes the navigation-named chapter in the
+    // same file is front matter, not in-chapter content, and a heading in a file whose own chapter
+    // the navigation never names is not adopted either.
+    let document = parse(build_front_matter_fixture()).await;
+
+    let titles = document
+        .root_sections
+        .iter()
+        .map(|section| section.title.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        titles,
+        vec!["Alpha Front", "Publisher Column", "Gamma Lone"]
+    );
+    let chapter = &document.root_sections[1];
+    assert!(chapter.children.is_empty());
+    let structure = structure_map(&document);
+    assert!(
+        !structure["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "unmapped_in_chapter_sections_nested"),
+        "nothing is nested here: {structure}"
+    );
+}
+
+#[tokio::test]
+async fn a_backward_volume_target_reanchors_onto_unmapped_front_matter() {
+    // The B2 shape: the second volume's NCX entry points at a fragment deep inside the first
+    // volume's content (`chap3.xhtml#beta-sub`), because the volume title page never got an
+    // anchor. The subsection that anchor names must keep its own title, the volume must become
+    // the unmapped title-page document that precedes its own chapters, and its chapters must
+    // nest under it.
+    let document = parse(build_backward_volume_fixture(true)).await;
+
+    let beta = find_section(&document.root_sections, "Beta Subsection")
+        .expect("the subsection keeps its heading title");
+    assert_eq!(beta.title, "Beta Subsection");
+
+    let volume = find_section(&document.root_sections, "Volume Two")
+        .expect("the volume front matter carries the volume label");
+    assert_eq!(volume.level, 1);
+    let chapter34 = volume
+        .children
+        .iter()
+        .find(|child| child.title == "Chapter Thirty-Four")
+        .expect("the volume's own chapter nests under it");
+    assert_eq!(chapter34.level, 2);
+    assert_eq!(chapter34.parent_id.as_ref(), Some(&volume.id));
+
+    // The chapter inside volume one stays a root sibling of the volume, not part of it.
+    assert!(find_section(&document.root_sections, "Chapter Three").is_some());
+
+    let structure = structure_map(&document);
+    assert!(
+        structure["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "navigation_container_target_reanchored"),
+        "the re-anchor must be visible: {structure}"
+    );
+    assert!(
+        !structure["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "navigation_container_backward_target"),
+        "no suppression is needed when front matter exists: {structure}"
+    );
+}
+
+#[tokio::test]
+async fn a_backward_volume_target_without_front_matter_does_not_hijack_the_subsection() {
+    // Negative case: the same mis-anchored volume entry, but the spine goes straight from the
+    // first volume's content to the second volume's first chapter. There is nothing the label
+    // can honestly name, so the subsection keeps its heading title and the container keeps only
+    // its structural ownership.
+    let document = parse(build_backward_volume_fixture(false)).await;
+
+    assert!(find_section(&document.root_sections, "Beta Subsection").is_some());
+    assert!(find_section(&document.root_sections, "Volume Two").is_none());
+
+    let chapter34 = find_section(&document.root_sections, "Chapter Thirty-Four")
+        .expect("the volume's chapter is still nested");
+    assert_eq!(chapter34.level, 3);
+    // Its parent is the subsection's Section (the container's structural owner), whose title is
+    // not hijacked.
+    let parent_id = chapter34.parent_id.as_ref().expect("parent").clone();
+    let parent = find_section_by_id(&document.root_sections, &parent_id).expect("parent present");
+    assert_eq!(parent.title, "Beta Subsection");
+
+    let structure = structure_map(&document);
+    assert!(
+        structure["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "navigation_container_backward_target"),
+        "the suppression must be visible: {structure}"
+    );
+}
+
+fn find_section<'a>(
+    sections: &'a [reading_mcp::domain::Section],
+    title: &str,
+) -> Option<&'a reading_mcp::domain::Section> {
+    for section in sections {
+        if section.title == title {
+            return Some(section);
+        }
+        if let Some(found) = find_section(&section.children, title) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_section_by_id<'a>(
+    sections: &'a [reading_mcp::domain::Section],
+    id: &reading_mcp::domain::SectionId,
+) -> Option<&'a reading_mcp::domain::Section> {
+    for section in sections {
+        if &section.id == id {
+            return Some(section);
+        }
+        if let Some(found) = find_section_by_id(&section.children, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// One spine document whose headings are all `<h1>`: the chapter title and three in-article
+/// headings, with an NCX naming only the chapter.
+fn build_flat_column_fixture() -> Vec<u8> {
+    build_zip(vec![
+        ("mimetype", "application/epub+zip".into()),
+        ("META-INF/container.xml", container_xml().into()),
+        (
+            "OPS/package.opf",
+            package(
+                r#"<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+<item id="column" href="column.xhtml" media-type="application/xhtml+xml"/>"#,
+                r#"<itemref idref="column"/>"#,
+                Some("ncx"),
+            ),
+        ),
+        (
+            "OPS/toc.ncx",
+            r#"<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/"><navMap>
+<navPoint id="n1"><navLabel><text>Publisher Column</text></navLabel><content src="column.xhtml#column"/></navPoint>
+</navMap></ncx>"#
+                .into(),
+        ),
+        (
+            "OPS/column.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<h1 id="column">Visible Column</h1><p>Column opening.</p>
+<h1>Alpha Craft</h1><p>Craft body.</p>
+<h1>Alpha Growth</h1><p>Growth body.</p>
+<h1>Alpha Notes</h1><p>Notes body.</p>
+</body></html>"#
+                .into(),
+        ),
+    ])
+}
+
+/// A file whose first heading precedes the chapter the navigation names, plus a second file the
+/// navigation never names at all.
+fn build_front_matter_fixture() -> Vec<u8> {
+    build_zip(vec![
+        ("mimetype", "application/epub+zip".into()),
+        ("META-INF/container.xml", container_xml().into()),
+        (
+            "OPS/package.opf",
+            package(
+                r#"<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+<item id="column" href="column.xhtml" media-type="application/xhtml+xml"/>
+<item id="gamma" href="gamma.xhtml" media-type="application/xhtml+xml"/>"#,
+                r#"<itemref idref="column"/><itemref idref="gamma"/>"#,
+                Some("ncx"),
+            ),
+        ),
+        (
+            "OPS/toc.ncx",
+            r#"<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/"><navMap>
+<navPoint id="n1"><navLabel><text>Publisher Column</text></navLabel><content src="column.xhtml#column"/></navPoint>
+</navMap></ncx>"#
+                .into(),
+        ),
+        (
+            "OPS/column.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<h1>Alpha Front</h1><p>Front matter.</p>
+<h1 id="column">Visible Column</h1><p>Column body.</p>
+</body></html>"#
+                .into(),
+        ),
+        (
+            "OPS/gamma.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<h1>Gamma Lone</h1><p>Lone body.</p>
+</body></html>"#
+                .into(),
+        ),
+    ])
+}
+
+/// The two-volume shape: `beta.xhtml` holds the first volume's chapter (with a subsection whose
+/// anchor the second volume's nav entry misuses), `volcover.xhtml` is an image-only title page
+/// with no headings at all, `volrights.xhtml` a rights page without headings, and
+/// `gamma.xhtml` the second volume's first chapter. With `front_matter` false the two middle
+/// files are absent from the spine.
+fn build_backward_volume_fixture(front_matter: bool) -> Vec<u8> {
+    let volume_children = r#"<navPoint id="v2c"><navLabel><text>Chapter Thirty-Four</text></navLabel><content src="gamma.xhtml#c34"/></navPoint>"#;
+    let ncx = format!(
+        r#"<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/"><navMap>
+<navPoint id="c3"><navLabel><text>Chapter Three</text></navLabel><content src="beta.xhtml#c3"/>
+<navPoint id="c3s"><navLabel><text>Beta Subsection</text></navLabel><content src="beta.xhtml#beta-sub"/></navPoint>
+</navPoint>
+<navPoint id="v2"><navLabel><text>Volume Two</text></navLabel><content src="beta.xhtml#beta-sub"/>{volume_children}</navPoint>
+</navMap></ncx>"#
+    );
+    let (manifest_extra, spine_extra, mut files) = if front_matter {
+        (
+            r#"<item id="volcover" href="volcover.xhtml" media-type="application/xhtml+xml"/>
+<item id="volrights" href="volrights.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<itemref idref="volcover"/><itemref idref="volrights"/>"#,
+            vec![
+                (
+                    "OPS/volcover.xhtml",
+                    r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><div><p>Volume two plate image.</p></div></body></html>"#
+                        .into(),
+                ),
+                (
+                    "OPS/volrights.xhtml",
+                    r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Volume two rights.</p></body></html>"#
+                        .into(),
+                ),
+            ],
+        )
+    } else {
+        ("", "", Vec::new())
+    };
+    let mut entries = vec![
+        ("mimetype", "application/epub+zip".into()),
+        ("META-INF/container.xml", container_xml().into()),
+        (
+            "OPS/package.opf",
+            package(
+                &format!(
+                    r#"<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+<item id="beta" href="beta.xhtml" media-type="application/xhtml+xml"/>
+{manifest_extra}
+<item id="gamma" href="gamma.xhtml" media-type="application/xhtml+xml"/>"#
+                ),
+                &format!(r#"<itemref idref="beta"/>{spine_extra}<itemref idref="gamma"/>"#),
+                Some("ncx"),
+            ),
+        ),
+        ("OPS/toc.ncx", ncx),
+        (
+            "OPS/beta.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<h1 id="c3">Visible Chapter Three</h1><p>Chapter body.</p>
+<h2 id="beta-sub">Beta Subsection</h2><p>Subsection body.</p>
+</body></html>"#
+                .into(),
+        ),
+    ];
+    entries.append(&mut files);
+    entries.push((
+        "OPS/gamma.xhtml",
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<h1 id="c34">Visible Chapter Thirty-Four</h1><p>Thirty-four body.</p>
+</body></html>"#
+            .into(),
+    ));
+    build_zip(entries)
+}
+
 async fn parse(bytes: Vec<u8>) -> reading_mcp::domain::Document {
     EpubParser::new(ArchiveLimits::default())
         .parse(RetrievedResource {

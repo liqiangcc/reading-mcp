@@ -179,6 +179,7 @@ impl EpubParser {
                 &entry_path,
                 &manifest_item.media_type,
                 &xhtml,
+                &self.limits,
             );
             let parsed = self.html.parse_sync(RetrievedResource {
                 source: DocumentSource(format!("epub:{entry_path}")),

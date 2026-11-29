@@ -143,7 +143,7 @@ the constant decides what is thrown away. The four effects to keep apart:
 | The change | Bump |
 | --- | --- |
 | Default PDF extraction publishes different text or different section boundaries for the same bytes | `PDF_TEXT_EXTRACTION_VERSION` |
-| PDF-only sentence boundary rules change (abbreviations, initials, closers) | `PDF_SENTENCE_RULES_VERSION` **and** `PDF_TEXT_EXTRACTION_VERSION` (so the stored rows re-ingest) |
+| PDF-only sentence boundary or guard rules change (abbreviations, initials, closers, the coarse guard) | `PDF_SENTENCE_RULES_VERSION` alone: it is in the handle checksum and in `current_ingest_fingerprint` (`src/application/open_document.rs:195-201`), so stored PDFs re-segment on first access without a re-extraction |
 | Paragraph/sentence splitting changes for any format | `TEXT_SEGMENTATION_VERSION` |
 | Normalized text, section content or the block projection changes | `NORMALIZATION_VERSION` (text) or `NORMALIZED_BLOCK_MODEL_VERSION` (projection) |
 | Normalized-document hash inputs or algorithm change | `NORMALIZED_DOCUMENT_HASH_VERSION` |

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use async_trait::async_trait;
 use encoding_rs::{Encoding, REPLACEMENT, WINDOWS_1252};
 use markup5ever::interface::tree_builder::TreeSink;
+use scraper::node::Node;
 use scraper::{ElementRef, Html, HtmlTreeSink, Selector};
 
 use crate::application::ports::{ApplicationError, Parser, RetrievedResource};
@@ -286,6 +287,53 @@ fn collect_content(
         if has_native_body_block_ancestor(element) {
             continue;
         }
+        // A quote or a list item that holds paragraphs is one block per paragraph, each keeping
+        // the container's kind: the container's own text is those paragraphs run together, with
+        // no boundary a reader or a segmenter can see. A container whose text is not all inside
+        // its paragraphs (stray text, a nested list, a nested quote) keeps one block, so no text
+        // is dropped.
+        let container_paragraphs = match tag {
+            "blockquote" | "li" => native_container_paragraphs(element),
+            _ => Vec::new(),
+        };
+        if !container_paragraphs.is_empty()
+            && container_text_is_all_in_paragraphs(element, &container_paragraphs)
+        {
+            let container_anchor = element.value().attr("id").map(str::to_string);
+            let mut first = true;
+            for paragraph in container_paragraphs {
+                let text = normalized_element_text(paragraph);
+                if text.is_empty() {
+                    continue;
+                }
+                // An `<ol>` item's marker belongs to the item, so it goes on the first paragraph
+                // only.
+                let text = match (first, kind) {
+                    (true, NormalizedBlockKind::ListItem) => {
+                        match ordered_list_ordinal_prefix(element, &text) {
+                            Some(prefix) => format!("{prefix}{text}"),
+                            None => text,
+                        }
+                    }
+                    _ => text,
+                };
+                first = false;
+                body_ordinal += 1;
+                let block = NativeBodyBlock {
+                    kind,
+                    text,
+                    anchor: paragraph
+                        .value()
+                        .attr("id")
+                        .map(str::to_string)
+                        .or_else(|| container_anchor.clone()),
+                    source_ordinal: body_ordinal,
+                };
+                push_native_body_block(&mut events, &mut preamble, block);
+            }
+            continue;
+        }
+
         let text = match tag {
             "pre" => element
                 .text()
@@ -315,11 +363,7 @@ fn collect_content(
             anchor: element.value().attr("id").map(str::to_string),
             source_ordinal: body_ordinal,
         };
-        if let Some(current) = events.last_mut() {
-            current.body.push(block);
-        } else {
-            preamble.push(block);
-        }
+        push_native_body_block(&mut events, &mut preamble, block);
     }
 
     Ok((events, preamble))
@@ -441,6 +485,55 @@ fn text_starts_with_ordinal(text: &str, label: &str) -> bool {
     }
 }
 
+fn push_native_body_block(
+    events: &mut [HeadingEvent],
+    preamble: &mut Vec<NativeBodyBlock>,
+    block: NativeBodyBlock,
+) {
+    if let Some(current) = events.last_mut() {
+        current.body.push(block);
+    } else {
+        preamble.push(block);
+    }
+}
+
+/// The `<p>` children of a `blockquote`/`li`, in document order.
+///
+/// A paragraph nested under another block container (`li > blockquote > p`) belongs to that
+/// container, not to this one, so the split below never emits it twice.
+fn native_container_paragraphs(element: ElementRef<'_>) -> Vec<ElementRef<'_>> {
+    let container_id = element.id();
+    element
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .filter(|descendant| descendant.value().name() == "p")
+        .filter(|paragraph| {
+            nearest_native_body_block_ancestor(*paragraph)
+                .is_some_and(|ancestor| ancestor.id() == container_id)
+        })
+        .collect()
+}
+
+/// True when every non-blank text node of `element` sits inside one of `paragraphs`.
+fn container_text_is_all_in_paragraphs(
+    element: ElementRef<'_>,
+    paragraphs: &[ElementRef<'_>],
+) -> bool {
+    let paragraph_ids = paragraphs
+        .iter()
+        .map(|paragraph| paragraph.id())
+        .collect::<Vec<_>>();
+    element.descendants().all(|node| match node.value() {
+        Node::Text(text) => {
+            text.trim().is_empty()
+                || node
+                    .ancestors()
+                    .any(|ancestor| paragraph_ids.contains(&ancestor.id()))
+        }
+        _ => true,
+    })
+}
+
 /// A caption is a block wherever the book puts it.
 ///
 /// `center`, `figcaption` and `caption` carry figure/table captions in real books, but none of
@@ -474,6 +567,15 @@ fn has_native_body_block_ancestor(element: ElementRef<'_>) -> bool {
         .filter(|node| node.id() != element_id)
         .filter_map(ElementRef::wrap)
         .any(|ancestor| normalized_block_kind(ancestor.value().name()).is_some())
+}
+
+fn nearest_native_body_block_ancestor(element: ElementRef<'_>) -> Option<ElementRef<'_>> {
+    let element_id = element.id();
+    element
+        .ancestors()
+        .filter(|node| node.id() != element_id)
+        .filter_map(ElementRef::wrap)
+        .find(|ancestor| normalized_block_kind(ancestor.value().name()).is_some())
 }
 
 fn build_html_sections(

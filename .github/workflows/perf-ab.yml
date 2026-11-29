@@ -111,11 +111,12 @@ jobs:
         id: verify
         run: |
           echo "measure=true" >> "$GITHUB_OUTPUT"
-          if cmp -s "$RUNNER_TEMP/out/reading-mcp-base" "$RUNNER_TEMP/out/reading-mcp-head"; then
+          if [ "${{ needs.resolve.outputs.base }}" = "${{ needs.resolve.outputs.head}}" ]; then
+            echo "base and head are the same commit: an A/A noise probe, measuring"
+          elif cmp -s "$RUNNER_TEMP/out/reading-mcp-base" "$RUNNER_TEMP/out/reading-mcp-head"; then
             src_base=$(git -C base-src rev-parse HEAD:src)
             src_head=$(git -C head-src rev-parse HEAD:src)
-            if [ "${{ needs.resolve.outputs.base }}" != "${{ needs.resolve.outputs.head }}" ] \
-                && [ "$src_base" != "$src_head" ]; then
+            if [ "$src_base" != "$src_head" ]; then
               echo "::error::base and head binaries are identical although src/ differs: the build is reusing artifacts it must not"
               exit 1
             fi

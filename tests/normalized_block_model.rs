@@ -78,6 +78,85 @@ line2</pre>
 }
 
 #[tokio::test]
+async fn epub_ordered_list_items_carry_their_ordinal() {
+    let document = HtmlParser
+        .parse(html_resource(
+            r#"<html><body>
+<h1>Lists</h1>
+<ol start="3"><li>Alpha item.</li><li>Beta item.</li></ol>
+<ol type="a"><li>Gamma item.</li></ol>
+<ol type="A" start="26"><li>Delta item.</li><li>Epsilon item.</li></ol>
+<ol type="i" start="4"><li>Zeta item.</li></ol>
+<ol type="I" reversed><li>Eta item.</li><li>Theta item.</li></ol>
+<ol><li value="7">Iota item.</li><li>Kappa item.</li></ol>
+</body></html>"#,
+        ))
+        .await
+        .expect("HTML should parse");
+
+    assert_eq!(
+        block_texts(&document),
+        vec![
+            "3. Alpha item.",
+            "4. Beta item.",
+            "a. Gamma item.",
+            "Z. Delta item.",
+            "AA. Epsilon item.",
+            "iv. Zeta item.",
+            "II. Eta item.",
+            "I. Theta item.",
+            "7. Iota item.",
+            "8. Kappa item.",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn unordered_and_already_numbered_list_items_are_unchanged() {
+    let document = HtmlParser
+        .parse(html_resource(
+            r#"<html><body>
+<h1>Lists</h1>
+<ul><li>Plain item.</li></ul>
+<ol><li>1. First numbered item.</li><li>Second item.</li></ol>
+<ol type="a"><li>a) Lettered item.</li></ol>
+<p>3. Not a list item.</p>
+</body></html>"#,
+        ))
+        .await
+        .expect("HTML should parse");
+
+    assert_eq!(
+        block_texts(&document),
+        vec![
+            "Plain item.",
+            "1. First numbered item.",
+            "2. Second item.",
+            "a) Lettered item.",
+            "3. Not a list item.",
+        ]
+    );
+}
+
+fn block_texts(document: &reading_mcp::domain::Document) -> Vec<String> {
+    let map = document
+        .normalized_block_map()
+        .expect("block map should validate")
+        .expect("block map should exist");
+    map.blocks
+        .iter()
+        .map(|block| {
+            document
+                .find_section(&block.owner_section_id)
+                .expect("block owner should exist")
+                .normalized_text_slice(block.normalized_range)
+                .expect("block range should resolve")
+                .to_string()
+        })
+        .collect()
+}
+
+#[tokio::test]
 async fn headingless_html_blocks_keep_contiguous_source_order() {
     let document = HtmlParser
         .parse(html_resource(

@@ -95,10 +95,10 @@ const OCR_IMAGE_ONLY_MIN_RASTER_COVERAGE: f64 = 0.5;
 pub struct PdfParser;
 
 #[derive(Clone, Debug, PartialEq)]
-struct PageText {
-    number: u32,
-    text: String,
-    chunks: Vec<String>,
+pub(super) struct PageText {
+    pub(super) number: u32,
+    pub(super) text: String,
+    pub(super) chunks: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -206,7 +206,7 @@ impl PdfParser {
         let (mut pages, extraction_errors) = {
             let mut prepared = super::pdf_text_repair::prepare_text_extraction(&pdf);
             let fallback_fonts = match prepared.as_mut() {
-                Some(copy) => super::pdf_text_repair::repair_fallback_fonts(copy),
+                Some(copy) => crate::parsing::pdf_text_repair::repair_fallback_fonts(copy),
                 None => super::pdf_text_repair::repair_fallback_fonts(&mut pdf),
             };
             #[cfg(test)]
@@ -219,6 +219,11 @@ impl PdfParser {
             drop(prepared);
             extracted
         };
+        // Page furniture (page numbers, running heads, masked date/volume footers, arXiv
+        // margin stamps) is dropped here, once per document and before every consumer of the
+        // page text: the scan verdict, the heading inference and the section builders all read
+        // the cleaned pages.
+        super::pdf_furniture::remove_page_furniture(&mut pages);
         // The two conditions must hold together: almost no text for the page
         // count, and pages that are actually painted by raster images. A text
         // PDF with a cover, a blank page or a figures appendix fails the second.
@@ -361,6 +366,10 @@ impl Parser for PdfParser {
     }
 }
 
+fn normalize_pdf_text(value: &str) -> String {
+    value.trim().to_string()
+}
+
 #[cfg(test)]
 fn extract_page_texts(pdf: &LopdfDocument, page_numbers: &[u32]) -> (Vec<PageText>, Vec<String>) {
     // The production repairs, applied to a copy so the caller keeps the tree it asserted on.
@@ -425,10 +434,6 @@ fn extract_page_texts_raw(
     }
 
     (pages, errors)
-}
-
-fn normalize_pdf_text(value: &str) -> String {
-    value.trim().to_string()
 }
 
 /// How many periods a run needs before it is a dot leader or a maths ellipsis.

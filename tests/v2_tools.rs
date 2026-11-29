@@ -696,7 +696,9 @@ fn markdown_traditional_fold_book() -> String {
     for (section, name) in [(1, "極光"), (2, "玄武岩"), (3, "燼")] {
         book.push_str(&format!("## {name}\n\n"));
         for sentence in 1..=10 {
-            book.push_str(&format!("第{section}節第{sentence}句提到數據的方式很直截了當。"));
+            book.push_str(&format!(
+                "第{section}節第{sentence}句提到數據的方式很直截了當。"
+            ));
         }
         book.push_str("\n\n");
     }

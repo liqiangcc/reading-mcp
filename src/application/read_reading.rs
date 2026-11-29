@@ -321,6 +321,12 @@ impl ReadReadingUseCase {
                 },
                 ReadingHandle::Section(section) => {
                     let index = self.section_index(view, walk, section).await?;
+                    // A section that carries no text must not answer with the next section's text
+                    // as if it were the caller's: say so, and name the first readable section the
+                    // walk would have continued from.
+                    if walk.total(index).await? == 0 {
+                        return Err(empty_section(walk, section, index).await?);
+                    }
                     Ok((index, 0))
                 }
                 ReadingHandle::Paragraph {
@@ -444,6 +450,31 @@ impl ReadReadingUseCase {
             ))
         })
     }
+}
+
+/// The `empty_section` answer of a text-less section: the requested section handle, and the first
+/// readable section after it (handle and title) when the document has one.
+async fn empty_section(
+    walk: &mut Walk<'_>,
+    section: &SectionHandle,
+    index: usize,
+) -> Result<ReadingError, ReadingError> {
+    let next = match walk.next_non_empty(index + 1).await? {
+        Some(next) => {
+            let (section_key, title) = walk.banner(next).await?;
+            let handle = SectionHandle {
+                document: section.document.clone(),
+                section_key,
+            }
+            .to_string();
+            Some((handle, title))
+        }
+        None => None,
+    };
+    Ok(ReadingError::empty_section(
+        format!("section {} carries no text", section.section_key),
+        next,
+    ))
 }
 
 /// The per-call view of a document's section streams, with the neighbour search every walk needs.

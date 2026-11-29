@@ -28,9 +28,9 @@ use crate::runtime::RuntimeConfig;
 use super::usage_log::{UsageLog, UsageRecord, doc_key_of, utc_timestamp};
 use super::v2_contracts::{
     BrowseRequest, CiteRequest, CiteView, FlatReadView, OpenRequest, OpenView, OutlineRequest,
-    OutlineView, ReadRequest, ReadView, SearchRequest, SearchView, SourceViewRequest, error_result,
-    retry_for, stale_cite_retry, stale_outline_retry, stale_read_retry, stale_search_retry,
-    stale_source_view_retry, text_result, too_long_retry,
+    OutlineView, ReadRequest, ReadView, SearchRequest, SearchView, SourceViewRequest,
+    empty_section_read_retry, error_result, retry_for, stale_cite_retry, stale_outline_retry,
+    stale_read_retry, stale_search_retry, stale_source_view_retry, text_result, too_long_retry,
 };
 
 #[derive(Clone)]
@@ -123,7 +123,7 @@ impl ReadingMcpServer {
     }
 
     #[tool(
-        description = "Read in order; from is a document, section, paragraph or sentence handle, or next. One sentence per call unless max_chars or back is given; back returns an anchor. A paragraph it cannot split comes back whole, with kind and degradation. Follow next."
+        description = "Read in order; from is a document/section/paragraph/sentence handle or next. One sentence per call unless max_chars or back; back anchors. Unsplittable paragraphs come back whole with kind and degradation; textless sections answer empty_section. Follow next."
     )]
     async fn read(
         &self,
@@ -172,6 +172,8 @@ impl ReadingMcpServer {
                     too_long_retry(&request, &error)
                 } else if error.code == ReadingErrorCode::StaleHandle {
                     stale_read_retry(&request, &error)
+                } else if error.code == ReadingErrorCode::EmptySection {
+                    empty_section_read_retry(&request, &error)
                 } else {
                     retry_for(&error)
                 };

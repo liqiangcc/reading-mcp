@@ -53,7 +53,7 @@ line2</pre>
     assert_eq!(owner.title, "Chapter");
     assert_eq!(
         owner.content,
-        "First paragraph.\n\nQuoted text.\n\nItem text.\n\nlet x = 1;\nline2\n\nA B"
+        "First paragraph.\n\nQuoted text.\n\nItem text.\n\nlet x = 1;\nline2\n\nA | B"
     );
 
     let expected = [
@@ -61,7 +61,7 @@ line2</pre>
         "Quoted text.",
         "Item text.",
         "let x = 1;\nline2",
-        "A B",
+        "A | B",
     ];
     for (source_order, (block, expected_text)) in map.blocks.iter().zip(expected).enumerate() {
         assert_eq!(block.source_order, source_order);
@@ -638,6 +638,190 @@ async fn normalized_block_validator_rejects_overlap_and_bad_source_order() {
 }
 
 #[tokio::test]
+async fn epub_table_emits_one_block_per_row_with_column_separators() {
+    let document = EpubParser::new(ArchiveLimits::default())
+        .parse(epub_resource(build_epub_body_fixture(
+            r#"<table id="grid">
+<thead><tr><th>Alpha</th><th>Beta</th></tr></thead>
+<tbody><tr><td>1</td><td>2</td></tr><tr><td></td><td>3</td></tr></tbody>
+</table>"#,
+        )))
+        .await
+        .expect("EPUB should parse");
+
+    let map = document
+        .normalized_block_map()
+        .expect("EPUB block map should validate")
+        .expect("EPUB block map should exist");
+    assert_eq!(map.blocks.len(), 3, "one block per table row");
+    assert!(
+        map.blocks
+            .iter()
+            .all(|block| block.kind == NormalizedBlockKind::Table),
+        "every row keeps the table kind: {:?}",
+        map.blocks
+            .iter()
+            .map(|block| block.kind)
+            .collect::<Vec<_>>()
+    );
+
+    let owner = document
+        .find_section(&map.blocks[0].owner_section_id)
+        .expect("row owner should exist");
+    let rows = map
+        .blocks
+        .iter()
+        .map(|block| {
+            owner
+                .normalized_text_slice(block.normalized_range)
+                .expect("row range should resolve")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        vec!["Alpha | Beta", "1 | 2", "| 3"],
+        "cells are separated and an empty cell keeps its column"
+    );
+    assert_eq!(
+        owner.content, "Alpha | Beta\n\n1 | 2\n\n| 3",
+        "the header row is its own block"
+    );
+
+    // One row, one unit: the table is still coarse, and every row is now its own unit.
+    let units = document
+        .try_paragraph_text_units()
+        .expect("row units should materialize")
+        .units;
+    assert_eq!(
+        units
+            .iter()
+            .map(|unit| unit.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Alpha | Beta", "1 | 2", "| 3"]
+    );
+
+    // The element's own anchor belongs to the first row only: no native location repeats.
+    assert_eq!(map.blocks[0].native_anchor.as_deref(), Some("grid"));
+    assert!(
+        map.blocks[1..]
+            .iter()
+            .all(|block| block.native_anchor.is_none()),
+        "later rows must not claim the table anchor again"
+    );
+}
+
+#[tokio::test]
+async fn epub_table_rows_leave_every_other_block_unchanged() {
+    let document = EpubParser::new(ArchiveLimits::default())
+        .parse(epub_resource(build_epub_body_fixture(
+            r#"<p id="prose">Alpha | Beta is prose, not a table row.</p>
+<ul><li id="item">one | two</li></ul>
+<pre id="code">let x = 1 | 2;</pre>
+<table id="single"><tr><td>only</td></tr></table>
+<table id="gap"><tr><td></td><td></td></tr></table>"#,
+        )))
+        .await
+        .expect("EPUB should parse");
+
+    let map = document
+        .normalized_block_map()
+        .expect("EPUB block map should validate")
+        .expect("EPUB block map should exist");
+    assert_eq!(
+        map.blocks.len(),
+        4,
+        "a row with no text at all still emits no block"
+    );
+    assert_eq!(
+        map.blocks
+            .iter()
+            .map(|block| block.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            NormalizedBlockKind::Paragraph,
+            NormalizedBlockKind::ListItem,
+            NormalizedBlockKind::Preformatted,
+            NormalizedBlockKind::Table,
+        ]
+    );
+
+    let owner = document
+        .find_section(&map.blocks[0].owner_section_id)
+        .expect("block owner should exist");
+    let texts = map
+        .blocks
+        .iter()
+        .map(|block| {
+            owner
+                .normalized_text_slice(block.normalized_range)
+                .expect("block range should resolve")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        texts,
+        vec![
+            "Alpha | Beta is prose, not a table row.",
+            "one | two",
+            "let x = 1 | 2;",
+            "only",
+        ],
+        "a pipe outside a table is text; a one-row table is one block"
+    );
+}
+
+#[tokio::test]
+async fn epub_table_caption_and_rows_are_each_their_own_block() {
+    let document = EpubParser::new(ArchiveLimits::default())
+        .parse(epub_resource(build_epub_body_fixture(
+            r#"<table id="grid">
+<caption>Table 1 Sample data</caption>
+<thead><tr><th>Alpha</th><th>Beta</th></tr></thead>
+<tbody><tr><td>1</td><td>2</td></tr></tbody>
+</table>"#,
+        )))
+        .await
+        .expect("EPUB should parse");
+
+    let map = document
+        .normalized_block_map()
+        .expect("EPUB block map should validate")
+        .expect("EPUB block map should exist");
+    assert_eq!(
+        map.blocks.len(),
+        3,
+        "the caption and each row is its own block"
+    );
+    assert!(
+        map.blocks
+            .iter()
+            .all(|block| block.kind == NormalizedBlockKind::Table),
+        "caption and rows keep the table kind: {:?}",
+        map.blocks
+            .iter()
+            .map(|block| block.kind)
+            .collect::<Vec<_>>()
+    );
+
+    let owner = document
+        .find_section(&map.blocks[0].owner_section_id)
+        .expect("row owner should exist");
+    let blocks = map
+        .blocks
+        .iter()
+        .map(|block| {
+            owner
+                .normalized_text_slice(block.normalized_range)
+                .expect("block range should resolve")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        blocks,
+        vec!["Table 1 Sample data", "Alpha | Beta", "1 | 2"],
+        "the caption is a block, and each row is one block"
+    );
+}
+
+#[tokio::test]
 async fn epub_center_caption_is_an_ordinary_block() {
     let document = EpubParser::new(ArchiveLimits::default())
         .parse(epub_resource(build_epub_caption_fixture()))
@@ -733,6 +917,19 @@ fn epub_resource(bytes: Vec<u8>) -> RetrievedResource {
         last_modified: None,
         metadata: Default::default(),
     }
+}
+
+fn build_epub_body_fixture(body: &str) -> Vec<u8> {
+    build_epub_fixture_with_chapter(
+        "Row Book",
+        "Row Chapter",
+        &format!(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<h1 id="chapter">Row Chapter</h1>
+{body}
+</body></html>"#
+        ),
+    )
 }
 
 fn build_epub_caption_fixture() -> Vec<u8> {

@@ -9,7 +9,7 @@ use crate::application::get_text_units::{
 };
 use crate::application::ports::{
     ApplicationError, BodyOrderWindow, DocumentHeader, DocumentKeyRow, DocumentRepository,
-    HandleRemap, HandleRemapUnit, LexicalSearchHit, LocatedRawResource, OriginalSourceRangePage,
+    HandleRemap, HandleRemapUnit, LexicalScanResult, LocatedRawResource, OriginalSourceRangePage,
     OwnedStreamUnit, ParsedCacheKey, ParsedDocumentCache, Parser, RawResourceCache,
     RetrievalOptions, RetrievedResource, Retriever, SearchHit, SearchIndex, SectionRow,
     SectionTextUnits, StoredStreamItem, TextUnitIndex, TextUnitStreamKey, TextUnitStreamSummary,
@@ -337,14 +337,17 @@ impl SearchIndex for ObservedSearchIndex {
         document_id: &DocumentId,
         query: &str,
         limit: usize,
-    ) -> Result<Vec<LexicalSearchHit>, ApplicationError> {
+    ) -> Result<LexicalScanResult, ApplicationError> {
         let started = Instant::now();
         let result = self.inner.search_lexical(document_id, query, limit).await;
         emit_search_event(
             started,
             query,
             limit,
-            result.as_ref().map(Vec::len).unwrap_or_default(),
+            result
+                .as_ref()
+                .map(|scan| scan.hits.len())
+                .unwrap_or_default(),
             result.is_ok(),
         );
         result
@@ -356,7 +359,7 @@ impl SearchIndex for ObservedSearchIndex {
         normalized_document_hash: &NormalizedDocumentHash,
         query: &str,
         limit: usize,
-    ) -> Result<Vec<LexicalSearchHit>, ApplicationError> {
+    ) -> Result<LexicalScanResult, ApplicationError> {
         let started = Instant::now();
         let result = self
             .inner
@@ -366,7 +369,10 @@ impl SearchIndex for ObservedSearchIndex {
             started,
             query,
             limit,
-            result.as_ref().map(Vec::len).unwrap_or_default(),
+            result
+                .as_ref()
+                .map(|scan| scan.hits.len())
+                .unwrap_or_default(),
             result.is_ok(),
         );
         result

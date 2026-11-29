@@ -4,14 +4,15 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 
 use crate::application::ports::{
-    ApplicationError, LEXICAL_TOKENIZER_VERSION, LexicalSearchHit, SearchHit, SearchIndex,
+    ApplicationError, LEXICAL_TOKENIZER_VERSION, LexicalScanResult, LexicalSearchHit, SearchHit,
+    SearchHitKind, SearchIndex,
 };
 use crate::domain::{Document, DocumentId, DocumentSegmentation, NormalizedDocumentHash};
 
 use super::lexical::{
     LexicalCandidate, MAX_SNIPPET_CHARS, build_lexical_candidates, compare_hits,
-    lexical_candidates_from_units, match_snippet, relaxed_score_candidate, score_candidate,
-    tokenize,
+    diversity_permutation, lexical_candidates_from_units, match_snippet, relaxed_score_candidate,
+    score_candidate, tokenize,
 };
 
 #[derive(Default)]
@@ -70,6 +71,7 @@ impl SearchIndex for InMemorySearchIndex {
         Ok(self
             .search_lexical(document_id, query, limit)
             .await?
+            .hits
             .into_iter()
             .map(|hit| SearchHit {
                 section_id: hit.section_id,
@@ -87,14 +89,17 @@ impl SearchIndex for InMemorySearchIndex {
         document_id: &DocumentId,
         query: &str,
         limit: usize,
-    ) -> Result<Vec<LexicalSearchHit>, ApplicationError> {
+    ) -> Result<LexicalScanResult, ApplicationError> {
         if query.trim().is_empty() {
             return Err(ApplicationError::InvalidRequest(
                 "search query must not be empty".into(),
             ));
         }
         if limit == 0 {
-            return Ok(vec![]);
+            return Ok(LexicalScanResult {
+                hits: vec![],
+                total: 0,
+            });
         }
 
         let documents = self
@@ -124,7 +129,15 @@ impl SearchIndex for InMemorySearchIndex {
                 })
                 .collect::<Vec<_>>();
         }
-        let mut scored = scored
+        // Every matching unit counts: a sentence, a paragraph no sentence belongs to, or a
+        // section title. A prose paragraph is already counted by its sentences.
+        let total = scored
+            .iter()
+            .filter(|(candidate, _)| {
+                candidate.candidate_kind != SearchHitKind::Paragraph || !candidate.has_sentences
+            })
+            .count();
+        let mut hits = scored
             .into_iter()
             .map(|(candidate, score)| LexicalSearchHit {
                 section_id: candidate.section_id.clone(),
@@ -139,8 +152,17 @@ impl SearchIndex for InMemorySearchIndex {
             })
             .collect::<Vec<_>>();
 
-        scored.sort_by(compare_hits);
-        scored.truncate(limit);
-        Ok(scored)
+        hits.sort_by(compare_hits);
+        let order = diversity_permutation(&hits, |hit| &hit.section_id);
+        let mut hits: Vec<LexicalSearchHit> = {
+            let mut slots: Vec<Option<LexicalSearchHit>> = hits.into_iter().map(Some).collect();
+            order
+                .into_iter()
+                .take(limit)
+                .map(|index| slots[index].take().expect("a hit is taken once"))
+                .collect()
+        };
+        hits.shrink_to_fit();
+        Ok(LexicalScanResult { hits, total })
     }
 }

@@ -45,6 +45,8 @@ pub struct SearchReadingHit {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchReadingResult {
+    /// The number of units the query matches in the document — a sentence, a paragraph no
+    /// sentence belongs to, or a section title — not the size of this page.
     pub total: usize,
     /// The sections named by the hits, in first-hit order: (section handle, title).
     pub sections: Vec<(String, String)>,
@@ -184,7 +186,7 @@ impl SearchReadingUseCase {
             .map(|(hit, _, _)| hit)
             .collect::<Vec<_>>();
         Ok(SearchReadingResult {
-            total: hits.len(),
+            total: found.total,
             sections,
             hits,
         })

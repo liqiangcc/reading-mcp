@@ -21,6 +21,10 @@ pub(crate) struct LexicalCandidate {
     pub(crate) text_locator: TextLocator,
     pub(crate) searchable_text: String,
     pub(crate) tokens: Vec<String>,
+    /// Whether sentences belong to this candidate's unit: only a paragraph can carry it, and a
+    /// paragraph sentences belong to is streamed sentence by sentence, so it is not a retrievable
+    /// match of its own.
+    pub(crate) has_sentences: bool,
 }
 
 pub(crate) fn build_lexical_candidates(
@@ -111,9 +115,16 @@ fn collect_section_candidates(
         section.title.clone(),
         section.location.clone(),
         TextLocator::for_section_with_hash(document, section, normalized_document_hash),
+        false,
         sink,
     )?;
 
+    let sentence_paragraphs: HashSet<usize> = sentences
+        .get(&section.id)
+        .into_iter()
+        .flatten()
+        .map(|sentence| sentence.paragraph_index)
+        .collect();
     for paragraph in paragraphs.get(&section.id).into_iter().flatten().copied() {
         push_candidate(
             document,
@@ -122,6 +133,7 @@ fn collect_section_candidates(
             paragraph.text.clone(),
             text_unit_location(section, paragraph.paragraph_index, None),
             TextLocator::for_paragraph(document, section, paragraph),
+            sentence_paragraphs.contains(&paragraph.paragraph_index),
             sink,
         )?;
     }
@@ -138,6 +150,7 @@ fn collect_section_candidates(
                 Some(sentence.sentence_index),
             ),
             TextLocator::for_sentence(document, section, sentence),
+            false,
             sink,
         )?;
     }
@@ -184,6 +197,7 @@ fn push_candidate(
     searchable_text: String,
     location: Location,
     text_locator: TextLocator,
+    has_sentences: bool,
     sink: &mut dyn FnMut(LexicalCandidate) -> Result<(), ApplicationError>,
 ) -> Result<(), ApplicationError> {
     let tokens = tokenize(&searchable_text);
@@ -199,6 +213,7 @@ fn push_candidate(
         text_locator,
         searchable_text,
         tokens,
+        has_sentences,
     })?;
     Ok(())
 }
@@ -622,6 +637,35 @@ pub(crate) const fn candidate_kind_order(kind: SearchHitKind) -> u8 {
         SearchHitKind::Paragraph => 1,
         SearchHitKind::Section => 2,
     }
+}
+
+/// The diversity permutation of hits already sorted by `compare_hits`: the best hit per section
+/// first, in the order those bests stand, then the second hits, and so on, so a page of `limit`
+/// hits covers up to `limit` sections instead of the first section's whole match list. Within a
+/// round the hits keep their sorted order. Returns a permutation: `out[i]` is the input index of
+/// the hit at position `i`.
+pub(crate) fn diversity_permutation<T>(
+    hits: &[T],
+    section_id: impl Fn(&T) -> &SectionId,
+) -> Vec<usize> {
+    let mut by_section: HashMap<&SectionId, Vec<usize>> = HashMap::new();
+    for (index, hit) in hits.iter().enumerate() {
+        by_section.entry(section_id(hit)).or_default().push(index);
+    }
+    // `rounds[k]` holds, in input order, the (k+1)-th hit of every section that has one.
+    let mut rounds: Vec<Vec<usize>> = Vec::new();
+    for indexes in by_section.values() {
+        for (k, &index) in indexes.iter().enumerate() {
+            if rounds.len() == k {
+                rounds.push(Vec::new());
+            }
+            rounds[k].push(index);
+        }
+    }
+    for round in &mut rounds {
+        round.sort_unstable();
+    }
+    rounds.into_iter().flatten().collect()
 }
 
 pub(crate) fn score_candidate(candidate: &LexicalCandidate, query: &str) -> Option<f32> {

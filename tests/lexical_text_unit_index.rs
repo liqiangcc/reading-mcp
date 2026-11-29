@@ -444,7 +444,7 @@ async fn sqlite_search_is_scoped_to_the_matched_document() {
         .search_lexical(&document_a.id, "物理帧", 10)
         .await
         .expect("search alone");
-    assert!(!alone_hits.is_empty());
+    assert!(!alone_hits.hits.is_empty());
 
     let shared_repository = SqliteDocumentRepository::open(directory.path().join("shared.sqlite"))
         .expect("shared repository");
@@ -466,8 +466,8 @@ async fn sqlite_search_is_scoped_to_the_matched_document() {
         .search_lexical(&document_a.id, "物理帧", 10)
         .await
         .expect("search a");
-    assert_eq!(scoped_hits.len(), alone_hits.len());
-    for (scoped, alone) in scoped_hits.iter().zip(alone_hits.iter()) {
+    assert_eq!(scoped_hits.hits.len(), alone_hits.hits.len());
+    for (scoped, alone) in scoped_hits.hits.iter().zip(alone_hits.hits.iter()) {
         assert_eq!(scoped.section_id, alone.section_id);
         assert_eq!(scoped.candidate_kind, alone.candidate_kind);
         assert_eq!(scoped.snippet, alone.snippet);
@@ -479,9 +479,10 @@ async fn sqlite_search_is_scoped_to_the_matched_document() {
         .search_lexical(&document_b.id, "物理帧", 10)
         .await
         .expect("search b");
-    assert!(!other_hits.is_empty());
+    assert!(!other_hits.hits.is_empty());
     assert!(
         other_hits
+            .hits
             .iter()
             .all(|hit| hit.section_id == SectionId("section://other".into())),
         "document B must only surface its own candidates"
@@ -516,7 +517,7 @@ async fn sqlite_reindex_keeps_one_stored_copy_of_the_document() {
         .await
         .expect("search after reindex");
     let mut seen = std::collections::HashSet::new();
-    for hit in &hits {
+    for hit in &hits.hits {
         assert!(
             seen.insert((
                 hit.candidate_kind,

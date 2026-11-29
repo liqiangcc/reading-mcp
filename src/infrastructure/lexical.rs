@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
+use super::han_fold;
 use crate::application::ports::{ApplicationError, LexicalSearchHit, SearchHitKind};
 use crate::domain::{
     Document, Location, NormalizedDocumentHash, Section, SectionId, SentenceTextUnit, TextLocator,
@@ -20,7 +21,6 @@ pub(crate) struct LexicalCandidate {
     pub(crate) location: Location,
     pub(crate) text_locator: TextLocator,
     pub(crate) searchable_text: String,
-    pub(crate) tokens: Vec<String>,
 }
 
 pub(crate) fn build_lexical_candidates(
@@ -186,8 +186,7 @@ fn push_candidate(
     text_locator: TextLocator,
     sink: &mut dyn FnMut(LexicalCandidate) -> Result<(), ApplicationError>,
 ) -> Result<(), ApplicationError> {
-    let tokens = tokenize(&searchable_text);
-    if tokens.is_empty() {
+    if tokenize(&searchable_text).is_empty() {
         return Ok(());
     }
     sink(LexicalCandidate {
@@ -198,13 +197,12 @@ fn push_candidate(
         location,
         text_locator,
         searchable_text,
-        tokens,
     })?;
     Ok(())
 }
 
 pub(crate) fn tokenize(value: &str) -> Vec<String> {
-    let normalized = value.to_lowercase();
+    let normalized = fold_lower(value);
     let mut output = Vec::new();
     let mut seen = HashSet::new();
 
@@ -305,6 +303,70 @@ pub(crate) fn lowercase_fast(text: &str) -> Cow<'_, str> {
     Cow::Owned(text.to_lowercase())
 }
 
+/// The form every match is decided on: Traditional characters folded to their Simplified target and
+/// the result lowercased. Text a reader sees is never passed through this; only the strings a match
+/// compares are.
+pub(crate) fn fold_lower(text: &str) -> Cow<'_, str> {
+    fold_lower_offsets(text).0
+}
+
+/// [`fold_lower`] plus whether the result keeps the input's byte offsets, so a slice of the result is
+/// the folded form of the same slice of the input. The fold always does — it maps one ideograph to one
+/// ideograph, and every ideograph is three UTF-8 bytes — and lowercasing does when every character
+/// keeps its UTF-8 width.
+///
+/// One detection pass decides what changes: a character that folds, an ASCII uppercase letter, and a
+/// character `lowercase_fast`'s simple paths cannot speak about. Nothing changing means the text is
+/// borrowed, and ASCII-only case changes are width-preserving, so the alignment scan only runs in the
+/// rare full-Unicode build.
+pub(crate) fn fold_lower_offsets(text: &str) -> (Cow<'_, str>, bool) {
+    let mut folds = false;
+    let mut ascii_case = false;
+    let mut full_case = false;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_case |= ch.is_ascii_uppercase();
+        } else if is_caseless(ch) {
+            folds |= han_fold::t2s(ch).is_some();
+        } else {
+            full_case = true;
+        }
+    }
+    if !folds && !ascii_case && !full_case {
+        return (Cow::Borrowed(text), true);
+    }
+    let folded = if folds {
+        han_fold::fold(text)
+    } else {
+        Cow::Borrowed(text)
+    };
+    if !ascii_case && !full_case {
+        // The fold is width-preserving, so the result is always aligned.
+        return (folded, true);
+    }
+    if !full_case {
+        // `lowercase_fast`'s ASCII build: one byte to one byte, so it is width-preserving too.
+        let mut lowered = String::with_capacity(folded.len());
+        for ch in folded.chars() {
+            if ch.is_ascii() {
+                lowered.push(ch.to_ascii_lowercase());
+            } else {
+                lowered.push(ch);
+            }
+        }
+        return (Cow::Owned(lowered), true);
+    }
+    // A character outside the ASCII and caseless ranges makes `lowercase_fast` answer with
+    // `to_lowercase`, which handles the position-dependent mappings (the final sigma) per char.
+    let lowered = lowercase_fast(folded.as_ref()).into_owned();
+    let aligned = lowered.len() == text.len()
+        && lowered
+            .chars()
+            .zip(text.chars())
+            .all(|(lowered, original)| lowered.len_utf8() == original.len_utf8());
+    (Cow::Owned(lowered), aligned)
+}
+
 /// Characters that `to_lowercase` always returns unchanged: CJK scripts and the punctuation ranges
 /// around them. Fullwidth Latin letters are deliberately absent, since they lowercase to ASCII.
 fn is_caseless(ch: char) -> bool {
@@ -318,8 +380,11 @@ fn is_caseless(ch: char) -> bool {
 /// One parsed search query: the tokens that must be found in a candidate's own `tokenize` output,
 /// plus the lowercase forms the prefilter and the phrase bonus compare against.
 pub(crate) struct LexicalQuery {
-    /// `query.to_lowercase()`; the phrase bonus compares candidates against it.
+    /// `fold_lower(query)`; the phrase bonus compares candidates against it.
     pub(crate) raw_lowered: String,
+    /// The other spelling of `raw_lowered` when the whole query is an entry of the phrase table
+    /// (`資訊`/`信息`): a text that holds it holds the query, in every token.
+    variants: Vec<&'static str>,
     /// `tokenize(query)`, in its order.
     pub(crate) tokens: Vec<String>,
     /// Per token: a CJK token (one or two CJK chars) is a `tokenize` member exactly when the lowered
@@ -342,7 +407,10 @@ impl LexicalQuery {
         if tokens.is_empty() {
             return None;
         }
-        let raw_lowered = query.to_lowercase();
+        let raw_lowered = fold_lower(query).into_owned();
+        let variants = han_fold::phrase_variant(&raw_lowered)
+            .into_iter()
+            .collect::<Vec<_>>();
         let phrase_is_token = tokens.iter().position(|token| *token == raw_lowered);
         let fold = tokens
             .iter()
@@ -368,6 +436,7 @@ impl LexicalQuery {
         prefilter.sort_by_key(|token| std::cmp::Reverse(token.chars().count()));
         Some(Self {
             raw_lowered,
+            variants,
             tokens,
             cjk,
             fold,
@@ -392,8 +461,19 @@ impl LexicalQuery {
         self.phrase_is_token
     }
 
-    /// Every query token is in `tokenize(text)`. `lowered` must be `lowercase_fast(text)`.
+    /// Whether `container` holds the other spelling of a whole-query phrase variant.
+    fn contains_variant(&self, container: &str) -> bool {
+        self.variants
+            .iter()
+            .any(|variant| container.contains(variant))
+    }
+
+    /// Every query token is in `tokenize(text)`. `lowered` must be `fold_lower(text)`.
     pub(crate) fn strict_match(&self, text: &str, lowered: &str) -> bool {
+        // The other spelling of the whole query stands for every token of it.
+        if self.contains_variant(lowered) {
+            return true;
+        }
         if !self
             .tokens
             .iter()
@@ -411,8 +491,11 @@ impl LexicalQuery {
             .all(|(token, &cjk)| cjk || tokens.contains(token))
     }
 
-    /// The number of query tokens in `tokenize(text)`. `lowered` must be `lowercase_fast(text)`.
+    /// The number of query tokens in `tokenize(text)`. `lowered` must be `fold_lower(text)`.
     pub(crate) fn relaxed_count(&self, text: &str, lowered: &str) -> usize {
+        if self.contains_variant(lowered) {
+            return self.tokens.len();
+        }
         let mut matched = 0usize;
         let mut tokens: Option<HashSet<String>> = None;
         for (token, &cjk) in self.tokens.iter().zip(&self.cjk) {
@@ -436,6 +519,9 @@ impl LexicalQuery {
     /// Prefilter on a larger lowered text that contains the candidates: could every token be in it?
     pub(crate) fn may_contain_all(&self, lowered_container: &str) -> bool {
         let container = self.prefilter_container(lowered_container);
+        if self.contains_variant(&container) {
+            return true;
+        }
         self.prefilter
             .iter()
             .all(|token| container.contains(token.as_str()))
@@ -444,6 +530,9 @@ impl LexicalQuery {
     /// Prefilter on a larger lowered text that contains the candidates: could any token be in it?
     pub(crate) fn may_contain_any(&self, lowered_container: &str) -> bool {
         let container = self.prefilter_container(lowered_container);
+        if self.contains_variant(&container) {
+            return true;
+        }
         self.prefilter
             .iter()
             .any(|token| container.contains(token.as_str()))
@@ -453,6 +542,10 @@ impl LexicalQuery {
     /// uses, so the count is a superset of the tokens `relaxed_count` and `strict_match` can find.
     pub(crate) fn contained_token_count(&self, lowered_container: &str) -> usize {
         let container = self.prefilter_container(lowered_container);
+        // A phrase variant stands for every token, exactly as a strict match on it would.
+        if self.contains_variant(&container) {
+            return self.prefilter.len();
+        }
         self.prefilter
             .iter()
             .filter(|token| container.contains(token.as_str()))
@@ -465,7 +558,10 @@ impl LexicalQuery {
     /// A query that folds a sigma always counts the phrase, because `to_lowercase` maps `Σ` by
     /// position: a unit slice can hold the phrase where the container it was cut from does not.
     pub(crate) fn container_bound(&self, lowered_container: &str, contained_tokens: usize) -> f32 {
-        let phrase = if self.fold || lowered_container.contains(self.raw_lowered.as_str()) {
+        let phrase = if self.fold
+            || lowered_container.contains(self.raw_lowered.as_str())
+            || self.contains_variant(lowered_container)
+        {
             4.0
         } else {
             0.0
@@ -505,7 +601,11 @@ pub(crate) fn score_lowered_with_phrase(
 ) -> f32 {
     let phrase_matched = match phrase_known {
         Some(known) => known,
-        None => lowered_text.contains(raw_lowered_query),
+        None => {
+            lowered_text.contains(raw_lowered_query)
+                || han_fold::phrase_variant(raw_lowered_query)
+                    .is_some_and(|variant| lowered_text.contains(variant))
+        }
     };
     let phrase_bonus = if phrase_matched { 4.0 } else { 0.0 };
     let kind_bonus = match kind {
@@ -624,19 +724,12 @@ pub(crate) const fn candidate_kind_order(kind: SearchHitKind) -> u8 {
     }
 }
 
-pub(crate) fn score_candidate(candidate: &LexicalCandidate, query: &str) -> Option<f32> {
-    let query_tokens = tokenize(query);
-    if query_tokens.is_empty() {
+pub(crate) fn score_candidate(candidate: &LexicalCandidate, query: &LexicalQuery) -> Option<f32> {
+    let lowered = fold_lower(&candidate.searchable_text);
+    if !query.strict_match(&candidate.searchable_text, &lowered) {
         return None;
     }
-    let candidate_tokens = candidate.tokens.iter().collect::<HashSet<_>>();
-    if !query_tokens
-        .iter()
-        .all(|token| candidate_tokens.contains(token))
-    {
-        return None;
-    }
-    Some(scored(candidate, query_tokens.len(), query))
+    Some(scored(candidate, query.token_count(), query, &lowered))
 }
 
 /// Relaxed counterpart of [`score_candidate`]: ranks candidates matching any
@@ -644,26 +737,28 @@ pub(crate) fn score_candidate(candidate: &LexicalCandidate, query: &str) -> Opti
 /// query produced zero hits on a multi-token query.
 pub(crate) fn relaxed_score_candidate(
     candidate: &LexicalCandidate,
-    query_tokens: &[String],
-    query: &str,
+    query: &LexicalQuery,
 ) -> Option<f32> {
-    let candidate_tokens = candidate.tokens.iter().collect::<HashSet<_>>();
-    let matched = query_tokens
-        .iter()
-        .filter(|token| candidate_tokens.contains(*token))
-        .count();
+    let lowered = fold_lower(&candidate.searchable_text);
+    let matched = query.relaxed_count(&candidate.searchable_text, &lowered);
     if matched == 0 {
         return None;
     }
-    Some(scored(candidate, matched, query))
+    Some(scored(candidate, matched, query, &lowered))
 }
 
-fn scored(candidate: &LexicalCandidate, matched: usize, query: &str) -> f32 {
-    score_lowered(
-        &lowercase_fast(&candidate.searchable_text),
-        &query.to_lowercase(),
+fn scored(
+    candidate: &LexicalCandidate,
+    matched: usize,
+    query: &LexicalQuery,
+    lowered: &str,
+) -> f32 {
+    score_lowered_with_phrase(
+        lowered,
+        &query.raw_lowered,
         candidate.candidate_kind,
         matched,
+        None,
     )
 }
 
@@ -677,7 +772,8 @@ pub(crate) fn match_snippet(text: &str, query: &str, max_chars: usize) -> String
         return text.into();
     }
 
-    let lowered = text.to_lowercase();
+    // Folding keeps the character count, so an offset found in the folded text indexes `text`.
+    let lowered = fold_lower(text);
     let anchor = tokenize(query)
         .iter()
         .filter_map(|token| lowered.find(token.as_str()))
@@ -713,8 +809,9 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        LexicalQuery, MAX_SNIPPET_CHARS, ParagraphPrefilters, is_caseless, lowercase_fast,
-        match_snippet, score_lowered, score_lowered_with_phrase, tokenize,
+        LexicalQuery, MAX_SNIPPET_CHARS, ParagraphPrefilters, fold_lower, fold_lower_offsets,
+        is_caseless, lowercase_fast, match_snippet, score_lowered, score_lowered_with_phrase,
+        tokenize,
     };
     use crate::application::ports::SearchHitKind;
     use crate::domain::{NormalizedTextIndex, NormalizedTextRange};
@@ -725,6 +822,142 @@ mod tests {
         for expected in ["虚", "拟", "内", "存", "虚拟", "拟内", "内存"] {
             assert!(tokens.iter().any(|token| token == expected), "{expected}");
         }
+    }
+
+    #[test]
+    fn tokenize_folds_traditional_characters_to_their_simplified_target() {
+        let tokens = tokenize("培養數據");
+        for expected in ["培", "养", "数", "据", "培养", "数据"] {
+            assert!(tokens.iter().any(|token| token == expected), "{expected}");
+        }
+        for traditional in ["養", "數", "據", "培養", "數據"] {
+            assert!(
+                !tokens.iter().any(|token| token == traditional),
+                "{traditional} must be folded away"
+            );
+        }
+    }
+
+    /// Both scripts must reach each other through the fold, in every matching entry point.
+    #[test]
+    fn a_traditional_query_matches_simplified_text_and_the_reverse() {
+        let samples = [
+            ("培养观察能力需要练习。", "培養"),
+            ("培養觀察能力需要練習。", "培养"),
+            ("这批数据来自三组样本。", "數據"),
+            ("這批數據來自三組樣本。", "数据"),
+            ("培养观察能力需要练习。", "培養觀察"),
+        ];
+        for (text, query) in samples {
+            let query = LexicalQuery::new(query).expect("query tokens");
+            let lowered = fold_lower(text);
+            assert!(
+                query.strict_match(text, &lowered),
+                "strict {query:?} in {text:?}",
+                query = query.raw_lowered
+            );
+            assert!(query.may_contain_all(&lowered), "prefilter {text:?}");
+            assert_eq!(
+                query.relaxed_count(text, &lowered),
+                query.token_count(),
+                "relaxed {text:?}"
+            );
+            assert_eq!(
+                query.container_bound(&lowered, query.contained_token_count(&lowered)),
+                score_lowered_with_phrase(
+                    &lowered,
+                    &query.raw_lowered,
+                    SearchHitKind::Sentence,
+                    query.token_count(),
+                    None,
+                ),
+                "the bound of a containing container is the unit score"
+            );
+        }
+    }
+
+    /// A lexical variant is not a character variant: only the phrase table can reach it.
+    #[test]
+    fn a_phrase_variant_matches_across_scripts() {
+        let text = "系統會把資訊整理成報表。";
+        let lowered = fold_lower(text);
+        assert!(lowered.contains("资讯"));
+        let query = LexicalQuery::new("信息").expect("query tokens");
+        assert!(query.strict_match(text, &lowered));
+        assert!(query.may_contain_all(&lowered));
+        assert_eq!(query.relaxed_count(text, &lowered), query.token_count());
+        assert_eq!(
+            score_lowered_with_phrase(
+                &lowered,
+                &query.raw_lowered,
+                SearchHitKind::Sentence,
+                query.token_count(),
+                None,
+            ),
+            4.0 + query.token_count() as f32 + 1.0,
+            "the phrase bonus sees the variant spelling"
+        );
+        // The reverse direction, from a Simplified book.
+        let text = "系统会把信息整理成报表。";
+        let lowered = fold_lower(text);
+        let query = LexicalQuery::new("資訊").expect("query tokens");
+        assert!(query.strict_match(text, &lowered));
+    }
+
+    /// Folding merges spellings of one word, never two different words.
+    #[test]
+    fn characters_that_do_not_fold_stay_apart_when_matching() {
+        let text = "青銅鼎與鼓都在展廳。";
+        let lowered = fold_lower(text);
+        assert!(
+            LexicalQuery::new("鼎")
+                .expect("query")
+                .strict_match(text, &lowered)
+        );
+        assert!(
+            !LexicalQuery::new("鼓")
+                .expect("query")
+                .strict_match("青銅鼎在展廳。", &fold_lower("青銅鼎在展廳。"))
+        );
+    }
+
+    /// The scan answers a unit slice from the section's folded text when the fold keeps byte offsets;
+    /// that shortcut is only sound if the slice of the folded text is the slice's own folded form.
+    #[test]
+    fn fold_lower_offsets_reports_when_a_slice_is_the_folded_slice() {
+        for text in [
+            "皇帝在朝堂上討論虛擬內存機制，頁表。「引用」",
+            "培养 and 培養",
+            "plain text",
+            "ＦＵＬＬＷＩＤＴＨ and 培養",
+        ] {
+            let (lowered, aligned) = fold_lower_offsets(text);
+            assert_eq!(lowered, fold_lower(text), "text {text:?}");
+            if !aligned {
+                continue;
+            }
+            assert_eq!(lowered.len(), text.len(), "text {text:?}");
+            for start in text
+                .char_indices()
+                .map(|(index, _)| index)
+                .chain([text.len()])
+            {
+                for end in (start + 1)..=text.len() {
+                    if !text.is_char_boundary(end) {
+                        continue;
+                    }
+                    assert_eq!(
+                        &lowered[start..end],
+                        fold_lower(&text[start..end]).as_ref(),
+                        "slice {start}..{end} of {text:?}"
+                    );
+                }
+            }
+        }
+        // Lowercasing that keeps every character's UTF-8 width keeps the byte alignment too.
+        assert!(fold_lower_offsets("UPPER and 培養").1);
+        // `İ` lowercases to two code points, so a section that holds it loses the alignment.
+        assert!(!fold_lower_offsets("İstanbul and 培養").1);
     }
 
     #[test]

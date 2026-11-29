@@ -9,9 +9,8 @@ use crate::application::ports::{
 use crate::domain::{Document, DocumentId, DocumentSegmentation, NormalizedDocumentHash};
 
 use super::lexical::{
-    LexicalCandidate, MAX_SNIPPET_CHARS, build_lexical_candidates, compare_hits,
+    LexicalCandidate, LexicalQuery, MAX_SNIPPET_CHARS, build_lexical_candidates, compare_hits,
     lexical_candidates_from_units, match_snippet, relaxed_score_candidate, score_candidate,
-    tokenize,
 };
 
 #[derive(Default)]
@@ -105,22 +104,25 @@ impl SearchIndex for InMemorySearchIndex {
             .get(document_id)
             .ok_or(ApplicationError::DocumentNotFound)?;
 
-        let query_tokens = tokenize(query);
+        let Some(lexical) = LexicalQuery::new(query) else {
+            return Err(ApplicationError::InvalidRequest(
+                "search query must contain searchable terms".into(),
+            ));
+        };
         let mut scored = candidates
             .iter()
             .filter_map(|candidate| {
-                score_candidate(candidate, query).map(|score| (candidate, score))
+                score_candidate(candidate, &lexical).map(|score| (candidate, score))
             })
             .collect::<Vec<_>>();
         // Strict all-token match is authoritative. Only when it yields nothing
         // on a multi-token query do we fall back to a deterministic any-token
         // (OR) ranking; single-token queries are never relaxed.
-        if scored.is_empty() && query_tokens.len() > 1 {
+        if scored.is_empty() && lexical.token_count() > 1 {
             scored = candidates
                 .iter()
                 .filter_map(|candidate| {
-                    relaxed_score_candidate(candidate, &query_tokens, query)
-                        .map(|score| (candidate, score))
+                    relaxed_score_candidate(candidate, &lexical).map(|score| (candidate, score))
                 })
                 .collect::<Vec<_>>();
         }

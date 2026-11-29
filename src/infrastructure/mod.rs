@@ -1,6 +1,7 @@
 mod budget;
 mod cache;
 mod file_cache;
+mod han_fold;
 mod lexical;
 mod memory_index;
 mod memory_repository;

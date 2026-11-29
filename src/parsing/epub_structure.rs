@@ -127,6 +127,11 @@ struct FlatSection {
     entry_path: String,
     source_title: String,
     source_level: u8,
+    /// Whether the XHTML heading hierarchy gave this Section a parent inside its own spine
+    /// document. Heading parentage never crosses a document boundary, so a Section without one
+    /// is a file-local root: exactly the kind of in-chapter heading a chapter's navigation node
+    /// must adopt when the navigation does not name it.
+    had_source_parent: bool,
     fallback_provenance: EpubStructureProvenance,
     applied_navigation: Option<AppliedNavigation>,
     aliases: Vec<EpubNavigationAliasFact>,
@@ -155,6 +160,9 @@ struct FlatNavigationNode {
     fragment: Option<String>,
     provenance: EpubNavigationProvenance,
     resolution_status: NavigationResolutionStatus,
+    /// Source orders of every descendant node in the navigation tree, so a container node can be
+    /// compared with the content its subtree claims.
+    descendant_source_orders: Vec<usize>,
 }
 
 pub(crate) fn reconcile_epub_structure(
@@ -177,9 +185,10 @@ pub(crate) fn reconcile_epub_structure(
         .map(|node| (node.source_order, node))
         .collect::<HashMap<_, _>>();
 
+    // Every node is resolved before ownership is assigned: a container node's target has to be
+    // compared with the targets of the nodes around it, which only exist once all resolution is
+    // done.
     let mut navigation_targets = HashMap::<usize, usize>::new();
-    let mut primary_for_section = HashMap::<usize, usize>::new();
-
     for node in &navigation_nodes {
         let Some(section_index) =
             resolve_navigation_section(node, &flat_sections, &mut diagnostics)
@@ -187,6 +196,21 @@ pub(crate) fn reconcile_epub_structure(
             continue;
         };
         navigation_targets.insert(node.source_order, section_index);
+    }
+
+    let suppressed_container_labels = reanchor_backward_containers(
+        &navigation_nodes,
+        &mut navigation_targets,
+        &flat_sections,
+        &mut diagnostics,
+    );
+
+    let mut primary_for_section = HashMap::<usize, usize>::new();
+
+    for node in &navigation_nodes {
+        let Some(&section_index) = navigation_targets.get(&node.source_order) else {
+            continue;
+        };
 
         if let Some(primary_source_order) = primary_for_section.get(&section_index).copied() {
             flat_sections[section_index]
@@ -215,6 +239,10 @@ pub(crate) fn reconcile_epub_structure(
                     node.source_order
                 ),
             });
+        } else if suppressed_container_labels.contains(&node.source_order) {
+            // The container keeps its ownership — its subtree's parentage depends on it — but its
+            // label is known not to name the Section it was mapped onto, so the source heading
+            // title is retained instead of being hijacked.
         } else {
             flat_sections[section_index].section_mut().title = node.label.clone();
         }
@@ -244,6 +272,7 @@ pub(crate) fn reconcile_epub_structure(
         &mut diagnostics,
     );
 
+    let mut unmapped_parent_nodes = 0usize;
     for (&section_index, &navigation_source_order) in &primary_for_section {
         let Some(node) = navigation_by_order.get(&navigation_source_order).copied() else {
             continue;
@@ -275,17 +304,21 @@ pub(crate) fn reconcile_epub_structure(
                             flat_sections[section_index].source_order
                         ),
                     }),
-                    None => diagnostics.push(EpubStructureDiagnostic {
-                        code: "navigation_parent_unmapped".into(),
-                        message: format!(
-                            "navigation node {} has no ancestor that maps to a canonical Section boundary; source heading parentage is retained",
-                            navigation_source_order
-                        ),
-                    }),
+                    None => unmapped_parent_nodes += 1,
                 }
             }
         }
     }
+    if unmapped_parent_nodes > 0 {
+        diagnostics.push(EpubStructureDiagnostic {
+            code: "navigation_parent_unmapped".into(),
+            message: format!(
+                "{unmapped_parent_nodes} navigation node(s) have no ancestor that maps to a canonical Section boundary; source heading parentage is retained for them"
+            ),
+        });
+    }
+
+    nest_unmapped_sections_under_navigation_owners(&mut flat_sections, &mut diagnostics);
 
     let applied_navigation_nodes = primary_for_section.len();
     let section_ids = flat_sections
@@ -385,6 +418,7 @@ fn flatten_sections(
             } else {
                 EpubStructureProvenance::XhtmlHeading
             };
+        let had_source_parent = section.parent_id.is_some();
         let source_title = section.title.clone();
         let source_level = section.level;
         output.push(FlatSection {
@@ -395,6 +429,7 @@ fn flatten_sections(
             entry_path: parsed.entry_path.clone(),
             source_title,
             source_level,
+            had_source_parent,
             fallback_provenance,
             applied_navigation: None,
             aliases: Vec::new(),
@@ -409,7 +444,16 @@ fn flatten_navigation(
     parent_source_order: Option<usize>,
     output: &mut Vec<FlatNavigationNode>,
 ) {
+    fn descendant_orders(node: &EpubNavigationNode, output: &mut Vec<usize>) {
+        for child in &node.children {
+            output.push(child.source_order);
+            descendant_orders(child, output);
+        }
+    }
+
     for node in nodes {
+        let mut descendant_source_orders = Vec::new();
+        descendant_orders(node, &mut descendant_source_orders);
         output.push(FlatNavigationNode {
             source_order: node.source_order,
             parent_source_order,
@@ -418,9 +462,132 @@ fn flatten_navigation(
             fragment: node.fragment.clone(),
             provenance: node.provenance,
             resolution_status: node.resolution_status,
+            descendant_source_orders,
         });
         flatten_navigation(&node.children, Some(node.source_order), output);
     }
+}
+
+/// A navigation node with children is a container: a volume, a part, or a chapter with
+/// subsections. Publishers routinely give a volume/part container a bogus target — the volume
+/// title page never got an anchor, so the href points at whatever was convenient, often an anchor
+/// deep inside the *previous* volume's content. Resolving that href verbatim hijacks the Section
+/// it lands in: the container's label replaces the heading title of a subsection that belongs to
+/// another part of the book (the ux1 report's `3.6.2`-as-volume-title case).
+///
+/// A container's target is backward when a navigation node that precedes it (outside its own
+/// subtree) already maps to content at or after it: the target then provably belongs to content
+/// the navigation has already passed, so the anchor cannot be the container's own start. Such a
+/// target is re-anchored to the first Section of the earliest wholly navigation-unmapped spine
+/// document immediately before the container's own content — the volume front matter, which is
+/// exactly what the label names — when one exists. When none exists the target cannot be repaired
+/// and the label is suppressed instead of hijacking the Section.
+///
+/// Returns the source orders of nodes whose labels must not overwrite their Section's title.
+fn reanchor_backward_containers(
+    navigation: &[FlatNavigationNode],
+    navigation_targets: &mut HashMap<usize, usize>,
+    sections: &[FlatSection],
+    diagnostics: &mut Vec<EpubStructureDiagnostic>,
+) -> HashSet<usize> {
+    let mut suppressed = HashSet::new();
+    let mut max_preceding_target: Option<usize> = None;
+    let mut reanchored = 0usize;
+    let mut suppressed_count = 0usize;
+    for node in navigation {
+        let Some(&target_index) = navigation_targets.get(&node.source_order) else {
+            continue;
+        };
+        let mut target_order = sections[target_index].source_order;
+        // A leaf node targeting earlier content is a cross-reference, not a container, and never
+        // claims a subtree; only containers are re-anchored.
+        let backward = !node.descendant_source_orders.is_empty()
+            && max_preceding_target.is_some_and(|max_order| max_order >= target_order);
+        if backward {
+            let earliest_descendant = node
+                .descendant_source_orders
+                .iter()
+                .filter_map(|order| navigation_targets.get(order))
+                .map(|index| sections[*index].source_order)
+                .min();
+            let reanchor = earliest_descendant.and_then(|boundary| {
+                first_wholly_unmapped_entry_before(
+                    boundary,
+                    target_order,
+                    navigation_targets,
+                    sections,
+                )
+            });
+            match reanchor {
+                Some(new_index) => {
+                    navigation_targets.insert(node.source_order, new_index);
+                    target_order = sections[new_index].source_order;
+                    reanchored += 1;
+                }
+                None => {
+                    suppressed.insert(node.source_order);
+                    suppressed_count += 1;
+                }
+            }
+        }
+        max_preceding_target = Some(
+            max_preceding_target.map_or(target_order, |max_order| max_order.max(target_order)),
+        );
+    }
+    if reanchored > 0 {
+        diagnostics.push(EpubStructureDiagnostic {
+            code: "navigation_container_target_reanchored".into(),
+            message: format!(
+                "{reanchored} navigation container node(s) targeted content the navigation had already passed; their anchors were re-based onto the unmapped front-matter document preceding their own content"
+            ),
+        });
+    }
+    if suppressed_count > 0 {
+        diagnostics.push(EpubStructureDiagnostic {
+            code: "navigation_container_backward_target".into(),
+            message: format!(
+                "{suppressed_count} navigation container node(s) targeted content the navigation had already passed and no unmapped front-matter document precedes their content; their labels are not applied to the mis-anchored Sections"
+            ),
+        });
+    }
+    suppressed
+}
+
+/// The first Section of the earliest spine document immediately before `boundary` (a source
+/// order) whose *every* Section is navigation-unmapped, skipping over the run of unmapped
+/// Sections that precede the boundary. A document that is only partly inside that run — one of
+/// its earlier Sections carries navigation — is real content of the preceding part of the book,
+/// so the search never enters it. `original_target_order` (the mis-anchored target) is treated
+/// as mapped for the scan: a container must not be re-anchored onto the very Section its label
+/// was hiding.
+fn first_wholly_unmapped_entry_before(
+    boundary: usize,
+    original_target_order: usize,
+    navigation_targets: &HashMap<usize, usize>,
+    sections: &[FlatSection],
+) -> Option<usize> {
+    let is_mapped = |index: usize| {
+        index == original_target_order || navigation_targets.values().any(|target| *target == index)
+    };
+    let mut run_start = None;
+    let mut index = boundary;
+    while index > 0 {
+        index -= 1;
+        if is_mapped(index) {
+            break;
+        }
+        run_start = Some(index);
+    }
+    let mut run_start = run_start?;
+    // If the run starts inside an entry (that entry also has earlier Sections), it is only the
+    // tail of a partly mapped document; skip forward past the rest of that entry.
+    if run_start > 0 && sections[run_start - 1].entry_path == sections[run_start].entry_path {
+        let entry = sections[run_start].entry_path.clone();
+        while run_start < boundary && sections[run_start].entry_path == entry {
+            run_start += 1;
+        }
+    }
+    (run_start < boundary && !is_mapped(run_start)).then_some(run_start)
 }
 
 fn resolve_navigation_section(
@@ -475,6 +642,60 @@ fn first_section_in_entry(entry_path: &str, sections: &[FlatSection]) -> Option<
     sections
         .iter()
         .position(|section| section.entry_path == entry_path)
+}
+
+/// Nests in-chapter headings under the chapter the navigation names.
+///
+/// Navigation hardly ever names every heading of a chapter: a column's in-article headings, a
+/// subsection the publisher left out of the TOC, a `sigil_not_in_toc` run-in heading. Before this
+/// pass such a Section kept its XHTML heading parentage, so in the common case where the chapter
+/// and its sections are all `<h1>` the in-chapter headings sat beside the chapter as top-level
+/// siblings and the outline was flat. A navigation-unmapped Section that is a file-local root (no
+/// XHTML heading parent — deeper headings already follow their nearest heading parent, which this
+/// pass then carries along) is adopted by the nearest preceding navigation-owned file-local root
+/// of the same spine document: the chapter its text belongs to. Levels are re-based on the final
+/// tree by `rewrite_canonical_paths`.
+fn nest_unmapped_sections_under_navigation_owners(
+    flat_sections: &mut [FlatSection],
+    diagnostics: &mut Vec<EpubStructureDiagnostic>,
+) {
+    let mut owner: Option<usize> = None;
+    let mut owner_entry: Option<String> = None;
+    let mut nested = 0usize;
+    let mut assignments: Vec<(usize, crate::domain::SectionId)> = Vec::new();
+    for (index, flat) in flat_sections.iter().enumerate() {
+        if owner_entry.as_deref() != Some(flat.entry_path.as_str()) {
+            owner = None;
+            owner_entry = Some(flat.entry_path.clone());
+        }
+        if flat.applied_navigation.is_some() {
+            if !flat.had_source_parent {
+                owner = Some(index);
+            }
+            continue;
+        }
+        if flat.had_source_parent {
+            continue;
+        }
+        let Some(owner_index) = owner else {
+            continue;
+        };
+        if flat_sections[owner_index].source_order < flat.source_order {
+            assignments.push((index, flat_sections[owner_index].section().id.clone()));
+        }
+    }
+    for (index, parent_id) in assignments {
+        flat_sections[index].section_mut().parent_id = Some(parent_id);
+        nested += 1;
+    }
+    if nested > 0 {
+        diagnostics.push(EpubStructureDiagnostic {
+            code: "unmapped_in_chapter_sections_nested".into(),
+            message: format!(
+                "{nested} navigation-unmapped Section(s) share their spine document with a navigation-named Section and were nested under it instead of the XHTML heading fallback"
+            ),
+        });
+    }
 }
 
 fn nearest_mapped_navigation_parent(

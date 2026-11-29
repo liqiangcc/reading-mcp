@@ -5527,13 +5527,19 @@ fn old_stream_positions(
 }
 
 fn target_at(layout: &SectionLayout, original_start: usize) -> Option<(RemapKind, usize, usize)> {
-    // Both layouts are stored in ascending order. A span that begins exactly at a sentence boundary
-    // maps to that sentence; every other span deliberately coarsens to its containing paragraph.
-    if let Ok(index) = layout
+    // Both layouts are stored in ascending order. The caller passes the first content character of
+    // the proven match, so the sentence that holds that character is the closest a reader can
+    // resume to the old unit's start, even when the boundary moved (a numbering or a leading
+    // closer that joined another sentence). Only a start no single sentence contains coarsens to
+    // its containing paragraph.
+    let index = layout
         .sentences
         .binary_search_by_key(&original_start, |sentence| sentence.start)
+        .unwrap_or_else(|insert| insert.saturating_sub(1));
+    if let Some(sentence) = layout.sentences.get(index)
+        && original_start >= sentence.start
+        && original_start < sentence.end
     {
-        let sentence = &layout.sentences[index];
         return Some((
             RemapKind::Sentence,
             sentence.paragraph_index,
@@ -5549,6 +5555,17 @@ fn target_at(layout: &SectionLayout, original_start: usize) -> Option<(RemapKind
         return None;
     }
     Some((RemapKind::Paragraph, paragraph.paragraph_index, 0))
+}
+
+/// The byte count of the non-alphanumeric prefix of one stripped needle. Whitespace is already
+/// stripped, so a leading closer (`）`), a numbering (`2.`) or a quote is punctuation and does not
+/// decide where the old unit's own text begins: the first alphanumeric character does. A needle
+/// without any alphanumeric character keeps the proven start itself.
+fn leading_punctuation_bytes(stripped: &str) -> usize {
+    stripped
+        .char_indices()
+        .find(|(_, ch)| ch.is_alphanumeric())
+        .map_or(0, |(byte, _)| byte)
 }
 
 /// Builds every provable remap from the rows still in the store to the replacement segmentation.
@@ -5698,7 +5715,8 @@ fn build_handle_remaps(
                 if count != 1 {
                     continue;
                 }
-                let Some(original_start) = proof.original_at_byte(first_match) else {
+                let content_byte = first_match + leading_punctuation_bytes(&needle.stripped);
+                let Some(original_start) = proof.original_at_byte(content_byte) else {
                     continue;
                 };
                 let Some((target_kind, target_paragraph, target_sentence)) =

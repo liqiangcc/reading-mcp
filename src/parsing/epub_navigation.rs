@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
-use roxmltree::{Document as XmlDocument, Node};
+use roxmltree::{Document as XmlDocument, Node, ParsingOptions};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
@@ -189,13 +189,37 @@ pub(crate) fn parse_package_facts(package_xml: &XmlDocument<'_>) -> EpubPackageF
     }
 }
 
+/// XML parsing options for EPUB navigation resources and their targets.
+///
+/// A document type declaration is ordinary there — every NCX is supposed to carry
+/// `<!DOCTYPE ncx …>` and most XHTML pages carry `<!DOCTYPE html …>` — so it is accepted instead of
+/// being rejected as `XML with DTD detected`. The crate keeps its own entity-expansion guard
+/// (depth and reference-count limits, so a billion-laughs DTD is still refused), and because no
+/// `entity_resolver` is supplied an external entity is discarded and never read from disk or the
+/// network; referencing one is a parse error.
+///
+/// The node limit is the archive's per-entry byte limit: every node in the parsed document needs at
+/// least one byte of the decoded entry, so this bounds the node tree by the size of the input the
+/// archive limits already allow.
+fn navigation_xml_options<'a>(limits: &ArchiveLimits) -> ParsingOptions<'a> {
+    ParsingOptions {
+        allow_dtd: true,
+        nodes_limit: u32::try_from(limits.max_entry_bytes).unwrap_or(u32::MAX),
+        entity_resolver: None,
+    }
+}
+
 pub(crate) fn remember_fragment_index(
     cache: &mut FragmentCache,
     entry_path: &str,
     media_type: &str,
     bytes: &[u8],
+    limits: &ArchiveLimits,
 ) {
-    cache.insert(entry_path.to_string(), fragment_index(media_type, bytes));
+    cache.insert(
+        entry_path.to_string(),
+        fragment_index(media_type, bytes, limits),
+    );
 }
 
 pub(crate) fn build_navigation_map<R: Read + Seek>(
@@ -224,7 +248,7 @@ pub(crate) fn build_navigation_map<R: Read + Seek>(
 
     for item in nav_items {
         match load_navigation_source(archive, package_path, item, limits, total_read) {
-            Ok((source_path, source)) => match parse_epub_nav(&source) {
+            Ok((source_path, source)) => match parse_epub_nav(&source, limits) {
                 Ok(raw_nodes) if !raw_nodes.is_empty() => {
                     let mut source_order = 0usize;
                     let nodes = resolve_nodes(
@@ -272,7 +296,7 @@ pub(crate) fn build_navigation_map<R: Read + Seek>(
 
     if let Some(item) = select_ncx_item(facts, &mut diagnostics) {
         match load_navigation_source(archive, package_path, item, limits, total_read) {
-            Ok((source_path, source)) => match parse_ncx(&source) {
+            Ok((source_path, source)) => match parse_ncx(&source, limits) {
                 Ok(raw_nodes) if !raw_nodes.is_empty() => {
                     let mut source_order = 0usize;
                     let nodes = resolve_nodes(
@@ -400,8 +424,9 @@ struct RawNavigationNode {
     children: Vec<RawNavigationNode>,
 }
 
-fn parse_epub_nav(source: &str) -> Result<Vec<RawNavigationNode>, String> {
-    let xml = XmlDocument::parse(source).map_err(|error| error.to_string())?;
+fn parse_epub_nav(source: &str, limits: &ArchiveLimits) -> Result<Vec<RawNavigationNode>, String> {
+    let xml = XmlDocument::parse_with_options(source, navigation_xml_options(limits))
+        .map_err(|error| error.to_string())?;
     let toc = xml
         .descendants()
         .find(|node| {
@@ -449,8 +474,9 @@ fn parse_epub_nav_list(ol: Node<'_, '_>) -> Vec<RawNavigationNode> {
         .collect()
 }
 
-fn parse_ncx(source: &str) -> Result<Vec<RawNavigationNode>, String> {
-    let xml = XmlDocument::parse(source).map_err(|error| error.to_string())?;
+fn parse_ncx(source: &str, limits: &ArchiveLimits) -> Result<Vec<RawNavigationNode>, String> {
+    let xml = XmlDocument::parse_with_options(source, navigation_xml_options(limits))
+        .map_err(|error| error.to_string())?;
     let nav_map = xml
         .descendants()
         .find(|node| node.is_element() && node.tag_name().name() == "navMap")
@@ -678,7 +704,7 @@ fn resolve_target<R: Read + Seek>(
         };
         fragment_cache.insert(
             entry_path.clone(),
-            fragment_index(&manifest_item.media_type, &bytes),
+            fragment_index(&manifest_item.media_type, &bytes, limits),
         );
     }
 
@@ -707,7 +733,7 @@ fn resolve_target<R: Read + Seek>(
     }
 }
 
-fn fragment_index(media_type: &str, bytes: &[u8]) -> FragmentIndex {
+fn fragment_index(media_type: &str, bytes: &[u8], limits: &ArchiveLimits) -> FragmentIndex {
     let source = match decode_html(bytes, media_type) {
         Ok((source, _)) => source,
         Err(error) => {
@@ -720,7 +746,7 @@ fn fragment_index(media_type: &str, bytes: &[u8]) -> FragmentIndex {
         media_type,
         "application/xhtml+xml" | "application/xml" | "text/xml"
     ) {
-        return match XmlDocument::parse(&source) {
+        return match XmlDocument::parse_with_options(&source, navigation_xml_options(limits)) {
             Ok(document) => FragmentIndex::Resolved(
                 document
                     .descendants()
@@ -733,37 +759,52 @@ fn fragment_index(media_type: &str, bytes: &[u8]) -> FragmentIndex {
                     })
                     .collect(),
             ),
+            // XHTML 1.1 pages use named entities such as `&nbsp;` that only the external DTD
+            // subset declares; that subset is never fetched, so a strict parse reports an unknown
+            // entity. The same bytes are already read by the lenient HTML5 tokenizer when the
+            // section text is parsed, so the fragment index falls back to it instead of losing
+            // every anchor on the page. A page whose anchors cannot be read either way stays
+            // malformed.
             Err(error) => {
-                FragmentIndex::Malformed(format!("target XHTML/XML is malformed: {error}"))
+                let ids = html_fragment_ids(&source);
+                if ids.is_empty() {
+                    FragmentIndex::Malformed(format!("target XHTML/XML is malformed: {error}"))
+                } else {
+                    FragmentIndex::Resolved(ids)
+                }
             }
         };
     }
     if media_type == "text/html" {
-        let document = Html::parse_document(&source);
-        let selector = match Selector::parse("[id], a[name]") {
-            Ok(selector) => selector,
-            Err(error) => {
-                return FragmentIndex::Malformed(format!(
-                    "failed building HTML fragment selector: {error}"
-                ));
-            }
+        return match html_fragment_ids_checked(&source) {
+            Ok(ids) => FragmentIndex::Resolved(ids),
+            Err(message) => FragmentIndex::Malformed(message),
         };
-        return FragmentIndex::Resolved(
-            document
-                .select(&selector)
-                .flat_map(|element| {
-                    [element.value().attr("id"), element.value().attr("name")]
-                        .into_iter()
-                        .flatten()
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
-                .collect(),
-        );
     }
     FragmentIndex::Malformed(format!(
         "unsupported fragment-index media type {media_type:?}"
     ))
+}
+
+/// Anchor ids of an HTML document, or of XHTML that a strict XML parse rejected.
+fn html_fragment_ids(source: &str) -> HashSet<String> {
+    html_fragment_ids_checked(source).unwrap_or_default()
+}
+
+fn html_fragment_ids_checked(source: &str) -> Result<HashSet<String>, String> {
+    let document = Html::parse_document(source);
+    let selector = Selector::parse("[id], a[name]")
+        .map_err(|error| format!("failed building HTML fragment selector: {error}"))?;
+    Ok(document
+        .select(&selector)
+        .flat_map(|element| {
+            [element.value().attr("id"), element.value().attr("name")]
+                .into_iter()
+                .flatten()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect())
 }
 
 pub(crate) fn is_supported_content_media_type(media_type: &str) -> bool {
@@ -885,7 +926,220 @@ fn count_resolved_nodes(nodes: &[EpubNavigationNode]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{percent_decode, resolve_archive_path};
+    use super::{
+        FragmentIndex, fragment_index, parse_epub_nav, parse_ncx, percent_decode,
+        resolve_archive_path,
+    };
+    use crate::parsing::archive::ArchiveLimits;
+
+    const NCX_WITH_DOCTYPE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN" "http://www.daisy.org/z3986/2005/ncx-2005-1.dtd">
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="urn:uuid:alpha"/></head>
+  <docTitle><text>Alpha manual</text></docTitle>
+  <navMap>
+    <navPoint id="np1" playOrder="1">
+      <navLabel><text>Alpha one</text></navLabel>
+      <content src="text/alpha01.xhtml"/>
+    </navPoint>
+    <navPoint id="np2" playOrder="2">
+      <navLabel><text>Alpha two</text></navLabel>
+      <content src="text/alpha02.xhtml#beta"/>
+      <navPoint id="np2-1" playOrder="3">
+        <navLabel><text>Beta one</text></navLabel>
+        <content src="text/alpha02.xhtml#beta-1"/>
+      </navPoint>
+    </navPoint>
+  </navMap>
+</ncx>
+"#;
+
+    const NAV_WITH_DOCTYPE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+  <head><title>Alpha contents</title></head>
+  <body>
+    <nav epub:type="toc" id="toc">
+      <h1>Contents</h1>
+      <ol>
+        <li><a href="text/alpha01.xhtml">Alpha one</a></li>
+        <li><a href="text/alpha02.xhtml#beta">Alpha two</a>
+          <ol><li><a href="text/alpha02.xhtml#beta-1">Beta one</a></li></ol>
+        </li>
+      </ol>
+    </nav>
+  </body>
+</html>
+"#;
+
+    const XHTML_WITH_DOCTYPE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>Alpha two</title></head>
+  <body>
+    <h1 id="beta">Alpha two</h1>
+    <h2 id="beta-1">Beta one</h2>
+  </body>
+</html>
+"#;
+
+    #[test]
+    fn ncx_with_a_document_type_declaration_yields_its_nav_points() {
+        let nodes = parse_ncx(NCX_WITH_DOCTYPE, &ArchiveLimits::default())
+            .expect("an NCX with the standard DOCTYPE must parse");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].label, "Alpha one");
+        assert_eq!(nodes[0].href.as_deref(), Some("text/alpha01.xhtml"));
+        assert_eq!(nodes[1].label, "Alpha two");
+        assert_eq!(nodes[1].href.as_deref(), Some("text/alpha02.xhtml#beta"));
+        assert_eq!(nodes[1].children.len(), 1);
+        assert_eq!(nodes[1].children[0].label, "Beta one");
+    }
+
+    #[test]
+    fn epub_nav_with_a_document_type_declaration_yields_its_toc() {
+        let nodes = parse_epub_nav(NAV_WITH_DOCTYPE, &ArchiveLimits::default())
+            .expect("a nav document with <!DOCTYPE html> must parse");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].label, "Alpha one");
+        assert_eq!(nodes[1].label, "Alpha two");
+        assert_eq!(nodes[1].children.len(), 1);
+        assert_eq!(
+            nodes[1].children[0].href.as_deref(),
+            Some("text/alpha02.xhtml#beta-1")
+        );
+    }
+
+    #[test]
+    fn fragment_index_reads_ids_from_xhtml_that_carries_a_document_type_declaration() {
+        match fragment_index(
+            "application/xhtml+xml",
+            XHTML_WITH_DOCTYPE.as_bytes(),
+            &ArchiveLimits::default(),
+        ) {
+            FragmentIndex::Resolved(ids) => {
+                assert!(ids.contains("beta"), "fragment ids were {ids:?}");
+                assert!(ids.contains("beta-1"), "fragment ids were {ids:?}");
+            }
+            FragmentIndex::Malformed(message) => {
+                panic!("a DTD-carrying XHTML target must not be malformed: {message}")
+            }
+        }
+    }
+
+    #[test]
+    fn xhtml_whose_named_entities_come_from_the_external_dtd_still_yields_its_fragment_index() {
+        // XHTML 1.0/1.1 pages use `&nbsp;` and friends, which only the external DTD subset
+        // declares. That subset is never fetched, so the strict parse cannot see the entity; the
+        // index still has to find the anchors in the same bytes the content parser accepts.
+        let xhtml = r#"<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>Alpha three</title></head>
+  <body>
+    <h1 id="gamma">Alpha&nbsp;three</h1>
+    <p><a name="gamma-note"></a>Note.</p>
+  </body>
+</html>
+"#;
+        match fragment_index(
+            "application/xhtml+xml",
+            xhtml.as_bytes(),
+            &ArchiveLimits::default(),
+        ) {
+            FragmentIndex::Resolved(ids) => {
+                assert!(ids.contains("gamma"), "fragment ids were {ids:?}");
+                assert!(ids.contains("gamma-note"), "fragment ids were {ids:?}");
+            }
+            FragmentIndex::Malformed(message) => {
+                panic!("a page with a named entity must not be malformed: {message}")
+            }
+        }
+    }
+
+    #[test]
+    fn an_xhtml_target_without_any_readable_anchor_stays_malformed() {
+        let garbage = b"\x00\x01 not markup at all \xff";
+        match fragment_index("application/xhtml+xml", garbage, &ArchiveLimits::default()) {
+            FragmentIndex::Resolved(ids) => panic!("no anchors were expected, got {ids:?}"),
+            FragmentIndex::Malformed(message) => {
+                assert!(
+                    message.contains("malformed"),
+                    "unexpected message: {message}"
+                )
+            }
+        }
+    }
+
+    #[test]
+    fn an_external_entity_in_a_dtd_is_never_resolved() {
+        // The entity is declared in the internal subset and referenced in the label. With no
+        // entity resolver the reference is discarded, so the document must fail to parse instead
+        // of pulling content from the URI.
+        let ncx = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE ncx [
+  <!ENTITY alpha SYSTEM "https://example.invalid/alpha.txt">
+]>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap>
+    <navPoint id="np1" playOrder="1">
+      <navLabel><text>Alpha &alpha;</text></navLabel>
+      <content src="text/alpha01.xhtml"/>
+    </navPoint>
+  </navMap>
+</ncx>
+"#;
+        let error = parse_ncx(ncx, &ArchiveLimits::default())
+            .expect_err("an unresolved external entity must not be expanded");
+        assert!(
+            error.contains("unknown entity reference"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_billion_laughs_dtd_is_still_refused() {
+        let ncx = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE ncx [
+  <!ENTITY lol "lol">
+  <!ENTITY lol1 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
+  <!ENTITY lol2 "&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;">
+  <!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">
+  <!ENTITY lol4 "&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;">
+  <!ENTITY lol5 "&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;">
+  <!ENTITY lol6 "&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;">
+  <!ENTITY lol7 "&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;">
+  <!ENTITY lol8 "&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;">
+  <!ENTITY lol9 "&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;">
+]>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap>
+    <navPoint id="np1" playOrder="1">
+      <navLabel><text>&lol9;</text></navLabel>
+      <content src="text/alpha01.xhtml"/>
+    </navPoint>
+  </navMap>
+</ncx>
+"#;
+        let error = parse_ncx(ncx, &ArchiveLimits::default())
+            .expect_err("a billion-laughs DTD must be refused");
+        assert!(
+            error.contains("entity reference loop"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn the_node_limit_comes_from_the_archive_limits() {
+        let limits = ArchiveLimits {
+            max_entries: 10,
+            max_entry_bytes: 4,
+            max_total_bytes: 64,
+        };
+        let error = parse_ncx(NCX_WITH_DOCTYPE, &limits)
+            .expect_err("a four-node limit must refuse this nav map");
+        assert!(error.contains("nodes limit"), "unexpected error: {error}");
+    }
 
     #[test]
     fn archive_paths_resolve_relative_and_percent_encoded_segments() {

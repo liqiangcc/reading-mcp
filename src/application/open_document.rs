@@ -251,11 +251,6 @@ impl OpenDocumentUseCase {
             let id = DocumentId::derive(&resource.final_source, &content_hash);
             let fingerprint = self.open_result_fingerprint(ingest_fingerprint);
             if let Some(result) = store.get(&id, &fingerprint).await? {
-                // A hit after a process restart is exactly the case where the in-memory scan text
-                // cache is empty, so the bounded warm runs here too. It runs after the result exists,
-                // never delays it, and stops at its own budget.
-                self.search_index
-                    .prewarm(&result.document_id, &result.normalized_document_hash);
                 return Ok(result);
             }
         }
@@ -406,10 +401,21 @@ impl OpenDocumentUseCase {
             let fingerprint = self.open_result_fingerprint(ingest_fingerprint);
             store.put(&result, &fingerprint).await?;
         }
-        // The result is complete, so the bounded warm may start: it runs in the background, never
-        // touches this response, yields to a foreground request and stops at its time budget.
+        Ok(result)
+    }
+
+    /// Starts the bounded background warm of the search index for a result this use case produced.
+    ///
+    /// The caller must call this **after its tool response is complete**, not here: an `open` still
+    /// reads section rows after this use case returns (`open_reading` builds the book overview from
+    /// them), and the warm's plan yields to any foreground request on the store. Started before the
+    /// response, the warm sees the open's own reads and skips the whole document (srch1: every open
+    /// logged `scan_prewarm` with `sections:0`, `skipped:"foreground"`).
+    ///
+    /// Starting it later is safe for a real foreground read: the warm yields before every section,
+    /// so a request that arrives after the response still stops it at the next section boundary.
+    pub fn prewarm_search_index(&self, result: &OpenDocumentResult) {
         self.search_index
             .prewarm(&result.document_id, &result.normalized_document_hash);
-        Ok(result)
     }
 }

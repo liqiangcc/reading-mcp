@@ -22,7 +22,7 @@ use crate::application::short_handle::{
     CursorUnit, DocumentHandle, ReadingCursor, ReadingFrom, ReadingHandle, SectionHandle,
     handle_checksum, paragraph_handle, parse_from, sentence_handle,
 };
-use crate::application::text_unit_stream::whole_paragraph_kind;
+use crate::application::text_unit_stream::{coarse_degradation, whole_paragraph_kind};
 use crate::domain::{DocumentId, SectionId};
 
 /// The largest `max_chars` a batch read accepts.
@@ -52,6 +52,9 @@ pub struct ReadReadingItem {
     /// The v2 `kind` of a whole paragraph returned in sentence mode: the content class of a table,
     /// code or container paragraph, or `paragraph` for a coarse prose one. `None` for a sentence.
     pub kind: Option<String>,
+    /// Why a whole paragraph came back in sentence mode, in the v1 code `cite` reports: the same
+    /// `coarse_degradation` string for the same paragraph. `None` for a sentence.
+    pub degradation: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -967,16 +970,20 @@ async fn render(
         document: document.clone(),
         section_key,
     };
+    // Only the sentence stream returns a whole paragraph; then the item carries its `kind` and the
+    // `degradation` `cite` reports for the same paragraph, so the caller can tell both what it got
+    // and why it got a paragraph instead of the sentence it asked for.
+    let (kind, degradation) = match (unit, &row.unit) {
+        (RequestedTextUnitKind::Sentence, OwnedStreamUnit::Paragraph(_)) => (
+            Some(whole_paragraph_kind(row.content_class).to_owned()),
+            Some(coarse_degradation(row.content_class).to_owned()),
+        ),
+        _ => (None, None),
+    };
     Ok(ReadReadingItem {
         handle: item_handle(&handle, row),
-        // Only the sentence stream returns a whole paragraph; then the item carries its `kind`, so
-        // the caller can tell a paragraph the guard kept whole from the sentence it asked for.
-        kind: match (unit, &row.unit) {
-            (RequestedTextUnitKind::Sentence, OwnedStreamUnit::Paragraph(_)) => {
-                Some(whole_paragraph_kind(row.content_class).to_owned())
-            }
-            _ => None,
-        },
+        kind,
+        degradation,
         text: row_text(row),
     })
 }

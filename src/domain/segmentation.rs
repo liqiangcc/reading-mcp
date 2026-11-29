@@ -403,13 +403,24 @@ impl Document {
         // needed for it.
         let guard = FallbackGuardProfile::for_media_type(&self.media_type);
         let pdf_sentence_rules = guard == FallbackGuardProfile::PdfProse;
+        // PDF-7e (#232): the name exemption is a property of the document, not of the
+        // paragraph. A camel-case name the paper is about appears once per paragraph and
+        // many times per document (`arXiv`, `ParSQuAD`, `TensorFlow`), and the guard cannot
+        // tell its junction from glue by its own characters. One pass over the document's
+        // text here builds the set every section and every sentence shares, so the guard
+        // never recomputes it per paragraph. PDF-only, like PDF-6d/6e/6f/7c.
+        let document_names = pdf_sentence_rules.then(|| document_name_tokens(self));
 
+        let profile = SegmentationProfile {
+            guard,
+            pdf_sentence_rules,
+            document_names: document_names.as_ref(),
+        };
         for section in &self.root_sections {
             collect_section_segmentation(
                 block_map,
                 section,
-                guard,
-                pdf_sentence_rules,
+                profile,
                 &mut sections,
                 &mut paragraph_source_order,
                 &mut sentence_source_order,
@@ -438,15 +449,28 @@ pub struct ParagraphCandidate {
     pub source: ParagraphBoundarySource,
 }
 
+/// What every section of one segmentation shares: the guard profile its media type selects,
+/// whether the PDF-6g sentence rules apply, and the document's repeated-name set (PDF-7e).
+#[derive(Clone, Copy)]
+struct SegmentationProfile<'a> {
+    guard: FallbackGuardProfile,
+    pdf_sentence_rules: bool,
+    document_names: Option<&'a HashSet<String>>,
+}
+
 fn collect_section_segmentation(
     block_map: Option<&NormalizedBlockMap>,
     section: &Section,
-    guard: FallbackGuardProfile,
-    pdf_sentence_rules: bool,
+    profile: SegmentationProfile<'_>,
     out: &mut Vec<SectionSegmentation>,
     paragraph_source_order: &mut usize,
     sentence_source_order: &mut usize,
 ) -> Result<(), SegmentationError> {
+    let SegmentationProfile {
+        guard,
+        pdf_sentence_rules,
+        document_names,
+    } = profile;
     let index = section.normalized_text_index();
     // The section's own blocks, in map order, are also the lookup table for every paragraph's
     // content class: a paragraph can only be a block of its own section.
@@ -566,11 +590,20 @@ fn collect_section_segmentation(
                     if paragraph_events < MIN_MISSING_SPACE_GLUE_EVENTS {
                         // Eligible, as a paragraph that never fired.
                     } else {
-                        // R1's name set is a property of the paragraph, so the same set
-                        // judges every sentence; recomputing it per sentence would let a
-                        // name that repeats across sentences look unrepeated.
-                        let repeated = repeated_name_tokens(&chars);
-                        let repeated = (!repeated.is_empty()).then_some(&repeated);
+                        // PDF-7e: the name set is the document's, built once in
+                        // `build_segmentation`, so the same set judges every paragraph and
+                        // every sentence - a name that repeats across paragraphs, or across
+                        // the sentences of one paragraph, is never glue. Only when no
+                        // document set is available (never for a PDF) does the paragraph
+                        // supply its own, as PDF-6e/7c did.
+                        let paragraph_names;
+                        let repeated = match document_names {
+                            Some(names) => Some(names),
+                            None => {
+                                paragraph_names = repeated_name_tokens(&chars);
+                                (!paragraph_names.is_empty()).then_some(&paragraph_names)
+                            }
+                        };
                         let paragraph_fires = count_glue_events(&chars, true, repeated)
                             >= MIN_MISSING_SPACE_GLUE_EVENTS;
                         if !paragraph_fires {
@@ -680,8 +713,7 @@ fn collect_section_segmentation(
         collect_section_segmentation(
             block_map,
             child,
-            guard,
-            pdf_sentence_rules,
+            profile,
             out,
             paragraph_source_order,
             sentence_source_order,
@@ -1736,7 +1768,8 @@ fn missing_space_glue_events(text: &str, guard: FallbackGuardProfile) -> usize {
 }
 
 /// One pass over every junction. `repeated` is the PDF-only name exemption: `None` counts every
-/// junction, as every non-PDF format does.
+/// junction, as every non-PDF format does. A segmentation passes the document's set (PDF-7e);
+/// judging one paragraph on its own passes that paragraph's set (PDF-6e/7c).
 fn count_glue_events(chars: &[char], pdf: bool, repeated: Option<&HashSet<String>>) -> usize {
     let mut events = 0usize;
     for index in 1..chars.len() {
@@ -1788,27 +1821,67 @@ fn count_glue_events(chars: &[char], pdf: bool, repeated: Option<&HashSet<String
 /// the guard is handed - in one pass, so the exemption stays O(paragraph).
 fn repeated_name_tokens(chars: &[char]) -> HashSet<String> {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut cursor = 0usize;
-    while cursor < chars.len() {
-        if !chars[cursor].is_alphanumeric() {
-            cursor += 1;
-            continue;
+    count_name_tokens(chars.iter().copied(), &mut counts);
+    repeated_from_counts(counts)
+}
+
+/// PDF-7e (#232): the same set over the whole document's text, built once in
+/// `build_segmentation` before the per-section loop. A name the paper is about appears once per
+/// paragraph and many times per document (`arXiv`, `ParSQuAD`, `DeepLabV3`, `MapReduce`,
+/// `PhysRevLett`), which is exactly the shape the paragraph-local set of PDF-6e/7c misses. The
+/// sections' own content is the text the paragraphs are cut from; section titles are not part of
+/// it.
+///
+/// The shape filter is per token, so it is applied while counting: a document is far too large to
+/// hold every token of it in a map, and no token that fails the name shape can ever be exempt.
+fn document_name_tokens(document: &Document) -> HashSet<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    fn visit(section: &Section, counts: &mut HashMap<String, usize>) {
+        count_name_tokens(section.content.chars(), counts);
+        for child in &section.children {
+            visit(child, counts);
         }
-        let start = cursor;
-        while cursor < chars.len() && chars[cursor].is_alphanumeric() {
-            cursor += 1;
-        }
-        *counts
-            .entry(chars[start..cursor].iter().copied().collect::<String>())
-            .or_default() += 1;
     }
+    for section in &document.root_sections {
+        visit(section, &mut counts);
+    }
+    repeated_from_counts(counts)
+}
+
+/// Counts the name-shaped tokens of one run of text, in one pass. Tokens are maximal runs of
+/// alphanumeric characters; a token that is not name-shaped is dropped rather than counted, since
+/// [`is_name_shaped_token`] does not depend on the count.
+fn count_name_tokens(chars: impl Iterator<Item = char>, counts: &mut HashMap<String, usize>) {
+    let mut token = String::new();
+    for ch in chars {
+        if ch.is_alphanumeric() {
+            token.push(ch);
+        } else if !token.is_empty() {
+            let done = std::mem::take(&mut token);
+            if is_name_shaped_token(&done) {
+                *counts.entry(done).or_default() += 1;
+            }
+        }
+    }
+    if is_name_shaped_token(&token) {
+        *counts.entry(token).or_default() += 1;
+    }
+}
+
+fn repeated_from_counts(counts: HashMap<String, usize>) -> HashSet<String> {
     counts
         .into_iter()
-        .filter(|(token, count)| {
-            *count >= 2 && (has_capital_run(token) || is_capitalized_name_token(token))
-        })
+        .filter(|(_, count)| *count >= 2)
         .map(|(token, _)| token)
         .collect()
+}
+
+/// The name shape both repeated-token sets require: a run of two or more ASCII capitals
+/// (`ChatGPT`, `LLaMA`), or a capital followed by one interior capital (`TensorFlow`, `PyTorch`).
+/// A merged run of ordinary words (`thecaseofRedPajama`) carries neither and keeps counting, and
+/// so does a math token (`𝑥𝑖`, `Φ`), whose capitals are not ASCII letters.
+fn is_name_shaped_token(token: &str) -> bool {
+    has_capital_run(token) || is_capitalized_name_token(token)
 }
 
 /// PDF-7c (#232): a repeated token that starts with a capital and carries one interior

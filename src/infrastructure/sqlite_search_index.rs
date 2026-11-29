@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::lexical::{
-    LEXICAL_SEARCH_INDEX_VERSION, LexicalQuery, MAX_SNIPPET_CHARS, compare_hits, lowercase_fast,
+    LEXICAL_SEARCH_INDEX_VERSION, LexicalQuery, MAX_SNIPPET_CHARS, compare_hits, fold_lower,
     match_snippet, score_lowered, text_unit_location,
 };
 use super::sqlite::{
@@ -156,7 +156,7 @@ fn collect_section_hits(
     mode: MatchMode,
     hits: &mut Vec<LexicalSearchHit>,
 ) {
-    let lowered = lowercase_fast(&section.title);
+    let lowered = fold_lower(&section.title);
     let score = match mode {
         MatchMode::Strict => {
             if query.strict_match(&section.title, &lowered) {

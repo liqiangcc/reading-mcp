@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::lexical::{
-    LexicalQuery, ParagraphPrefilters, candidate_kind_order, lowercase_fast,
+    LexicalQuery, ParagraphPrefilters, candidate_kind_order, fold_lower, fold_lower_offsets,
     score_lowered_with_phrase,
 };
 use super::observability::{
@@ -109,34 +109,57 @@ fn scan_thread_count() -> usize {
 struct ScanSectionText {
     text: Arc<str>,
     lowered: LoweredSectionText,
+    /// Whether `lowered` keeps `text`'s byte offsets, so a slice of the text can be answered by the
+    /// same slice of `lowered` instead of folding it again.
+    aligned: bool,
 }
 
 enum LoweredSectionText {
-    /// `lowercase_fast` borrowed the text: it lowercases to itself, so every slice of it does too.
+    /// `fold_lower` borrowed the text: it folds and lowercases to itself, so every slice does too.
     Borrowed,
-    /// The lowercase copy, kept because lowercasing changes the text.
+    /// The folded, lowercased copy, kept because folding or lowercasing changes the text.
     Owned(Arc<str>),
 }
 
 impl ScanSectionText {
     fn new(text: String) -> Self {
-        let lowered = match lowercase_fast(&text) {
+        let (lowered, aligned) = fold_lower_offsets(&text);
+        let lowered = match lowered {
             Cow::Borrowed(_) => LoweredSectionText::Borrowed,
             Cow::Owned(lowered) => LoweredSectionText::Owned(Arc::from(lowered)),
         };
         Self {
             text: Arc::from(text),
             lowered,
+            aligned,
+        }
+    }
+
+    /// The folded, lowercased form of one unit slice of this section.
+    fn lowered_slice<'a>(&'a self, slice: &'a str) -> Cow<'a, str> {
+        match &self.lowered {
+            // The whole section folds to itself, so every slice of it does too.
+            LoweredSectionText::Borrowed => Cow::Borrowed(slice),
+            LoweredSectionText::Owned(lowered) => {
+                if self.aligned {
+                    // The slice always comes from `self.text`, so the pointer difference is its byte
+                    // offset; a slice from anywhere else falls through to the fold below.
+                    let offset =
+                        (slice.as_ptr() as usize).wrapping_sub(self.text.as_ptr() as usize);
+                    if let Some(slice_lowered) = lowered
+                        .get(offset..)
+                        .and_then(|rest| rest.get(..slice.len()))
+                    {
+                        return Cow::Borrowed(slice_lowered);
+                    }
+                }
+                fold_lower(slice)
+            }
         }
     }
 
     fn text(&self) -> &str {
         &self.text
-    }
-
-    /// Whether the whole section lowercases to itself, so every slice of it does too.
-    fn lowered_is_borrowed(&self) -> bool {
-        matches!(self.lowered, LoweredSectionText::Borrowed)
     }
 
     fn lowered(&self) -> &str {
@@ -3498,7 +3521,7 @@ enum ScanPhase {
 pub struct ScanTimings {
     /// `load_section_text`, per section.
     pub read_text: std::time::Duration,
-    /// `lowercase_fast` plus the prefilter over the whole section, per section.
+    /// `fold_lower` plus the prefilter over the whole section, per section.
     pub section_prefilter: std::time::Duration,
     /// The layout blob read and `SectionLayout::decode`, per scanned section.
     pub layout_decode: std::time::Duration,
@@ -3861,9 +3884,6 @@ impl<'a> SectionScanner<'a> {
         if self.skips(section.bound) {
             return Ok(());
         }
-        // A borrowed whole-section lowercase means every char of the section lowercases to itself, so
-        // every slice of it does too and the per-slice lowercasing can be skipped.
-        let borrowed = text.lowered_is_borrowed();
         let mut prefilters = ParagraphPrefilters::new(ParagraphPrefilters::ranges_increase(
             layout
                 .paragraphs
@@ -3877,7 +3897,7 @@ impl<'a> SectionScanner<'a> {
                 .tally(|timings| timings.paragraphs_evaluated += 1);
             let slice =
                 slice_section_text_str(&index, paragraph.start, paragraph.end, "paragraph")?;
-            let lowered = slice_lowered(slice, borrowed);
+            let lowered = text.lowered_slice(slice);
             let prefilter = match mode {
                 MatchMode::Strict => query.may_contain_all(&lowered),
                 MatchMode::Relaxed => query.may_contain_any(&lowered),
@@ -3929,7 +3949,7 @@ impl<'a> SectionScanner<'a> {
                         sentence.parent_end,
                         "paragraph",
                     )?;
-                    let parent_lowered = slice_lowered(parent_slice, borrowed);
+                    let parent_lowered = text.lowered_slice(parent_slice);
                     let prefilter = match mode {
                         MatchMode::Strict => query.may_contain_all(&parent_lowered),
                         MatchMode::Relaxed => query.may_contain_any(&parent_lowered),
@@ -3942,7 +3962,7 @@ impl<'a> SectionScanner<'a> {
                 continue;
             }
             let slice = slice_section_text_str(&index, sentence.start, sentence.end, "sentence")?;
-            let lowered = slice_lowered(slice, borrowed);
+            let lowered = text.lowered_slice(slice);
             let Some(score) = unit_score(query, mode, slice, &lowered, SearchHitKind::Sentence)
             else {
                 continue;
@@ -4378,16 +4398,6 @@ fn unit_score_after_all_prefilter(
 /// the whole lowered query proves the phrase.
 fn strict_phrase_known(query: &LexicalQuery) -> Option<bool> {
     query.phrase_is_token().map(|_| true)
-}
-
-/// The lowercase form of one unit slice. A whole section that lowercased to itself (`borrowed_section`)
-/// lowercases every slice of it to itself too.
-fn slice_lowered<'a>(slice: &'a str, borrowed_section: bool) -> Cow<'a, str> {
-    if borrowed_section {
-        Cow::Borrowed(slice)
-    } else {
-        lowercase_fast(slice)
-    }
 }
 
 fn sort_scanned_hits(hits: &mut [ScannedUnitHit], section_ids: &[SectionId]) {

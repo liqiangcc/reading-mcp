@@ -108,6 +108,14 @@ Han, Hiragana, Katakana and Hangul runs emit deterministic unigrams + adjacent b
 
 This provides bounded lexical substring retrieval without whitespace-only assumptions.
 
+### Traditional ↔ Simplified
+
+Before tokenizing, every Traditional character is folded to its Simplified target and the result is
+lowercased (`src/infrastructure/han_fold.rs`). The query and the text are folded the same way, so
+`培養` and `培养` produce the same tokens and `資訊` is reachable from `信息` through a small phrase
+table for lexical variants. Folding is for matching only: the reader's text is never rewritten, and a
+hit still quotes the script its own unit is written in.
+
 ## 5. Shared fallible candidate builder
 
 InMemory and SQLite indexes consume one candidate builder and tokenizer policy. Neither maintains its own Paragraph/Sentence splitting logic.

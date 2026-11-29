@@ -181,14 +181,6 @@ impl LayoutPdfParser {
         self
     }
 
-    /// Uses an already verified private runtime; `python` is its internal path.
-    /// No host interpreter fallback. Native source-view keeps its own renderer.
-    pub fn with_ocr_runtime_root(mut self, root: PathBuf) -> Self {
-        self.ocr_runtime_root = Some(root);
-        self.systemd_ocr_sandbox = true;
-        self
-    }
-
     pub fn with_ocr_runtime_package(mut self, root: PathBuf, manifest: PathBuf) -> Self {
         self.ocr_runtime_root = Some(root);
         self.ocr_runtime_manifest = Some(manifest);

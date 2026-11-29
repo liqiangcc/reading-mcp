@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use base64::Engine;
@@ -63,14 +62,6 @@ impl ReadingMcpServer {
     pub fn from_env() -> Result<Self, String> {
         let config = RuntimeConfig::from_env()?;
         crate::runtime::build_server(config).map_err(|error| error.to_string())
-    }
-
-    pub fn with_local_roots(local_roots: Vec<PathBuf>) -> Self {
-        let config = RuntimeConfig {
-            local_roots,
-            ..RuntimeConfig::default()
-        };
-        crate::runtime::build_server(config).expect("Reading MCP runtime must build")
     }
 
     #[allow(clippy::too_many_arguments)]

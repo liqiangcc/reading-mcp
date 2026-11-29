@@ -71,6 +71,57 @@ fn epub_book() -> Vec<u8> {
     writer.finish().expect("ZIP finish").into_inner()
 }
 
+/// An EPUB with one prose paragraph and one section of structural blocks: a list item, a
+/// blockquote and a `<pre>` block, under a heading whose words appear nowhere else.
+fn epub_block_book() -> Vec<u8> {
+    let cursor = Cursor::new(Vec::new());
+    let mut writer = ZipWriter::new(cursor);
+    let options = SimpleFileOptions::default();
+    let entries: [(&str, &str); 5] = [
+        ("mimetype", "application/epub+zip"),
+        (
+            "META-INF/container.xml",
+            r#"<?xml version="1.0"?>
+<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>
+<rootfile full-path="OPS/package.opf" media-type="application/oebps-package+xml"/>
+</rootfiles></container>"#,
+        ),
+        (
+            "OPS/package.opf",
+            r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Block Book</dc:title></metadata>
+  <manifest>
+    <item id="first" href="first.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="first"/></spine>
+</package>"#,
+        ),
+        (
+            "OPS/nav.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+<nav epub:type="toc"><ol><li><a href="first.xhtml#top">Signal Book</a></li></ol></nav>
+</body></html>"#,
+        ),
+        (
+            "OPS/first.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<h1 id="top">Signal Book</h1>
+<p>Alpha one is a prose sentence. Alpha two is a prose sentence.</p>
+<h2 id="drift">Quasar Drift</h2>
+<ul><li>Listed marker: zephyr lane.</li></ul>
+<blockquote>Quoted marker: nimbus path.</blockquote>
+<pre>let cobalt_row = &quot;cobalt row&quot;;</pre>
+</body></html>"#,
+        ),
+    ];
+    for (name, content) in entries {
+        writer.start_file(name, options).expect("ZIP entry");
+        writer.write_all(content.as_bytes()).expect("ZIP content");
+    }
+    writer.finish().expect("ZIP finish").into_inner()
+}
+
 fn build_pdf() -> Vec<u8> {
     let mut document = PdfDocument::with_version("1.5");
     let pages_id = document.new_object_id();
@@ -443,10 +494,121 @@ async fn search_returns_sentence_handles_that_read_at_the_match() {
         let snippet = hit[1].as_str().expect("snippet");
         assert!(snippet.chars().count() <= 120);
         assert!(snippet.contains("Alpha"), "the snippet carries the match");
+        assert_eq!(
+            hit[2], "sentence",
+            "a prose sentence hit is still a sentence handle: {found}"
+        );
         let read = payload(&call(&client, "read", json!({ "from": handle })).await);
         assert!(
             flat_text(&read).contains("Alpha"),
             "the hit handle reads its own sentence: {read}"
+        );
+    }
+
+    client.cancel().await.expect("client should close cleanly");
+}
+
+#[tokio::test]
+async fn search_finds_list_quote_and_code_paragraphs_and_a_title_section() {
+    let directory = tempfile::tempdir().expect("temporary directory should be created");
+    let path = directory.path().join("blocks.epub");
+    tokio::fs::write(&path, epub_block_book())
+        .await
+        .expect("fixture should be written");
+    let client = start_client(directory.path(), &directory.path().join("state")).await;
+    let doc = v2_open(&client, &path).await["doc"]
+        .as_str()
+        .expect("doc handle")
+        .to_owned();
+
+    // A phrase inside a list item, a blockquote and a <pre> block: each is a paragraph hit that
+    // `read` opens as the whole block.
+    for (query, text) in [
+        ("zephyr lane", "Listed marker: zephyr lane."),
+        ("nimbus path", "Quoted marker: nimbus path."),
+        ("cobalt row", "let cobalt_row = \"cobalt row\";"),
+    ] {
+        let found = payload(
+            &call(
+                &client,
+                "search",
+                json!({ "doc": doc, "query": query, "limit": 10 }),
+            )
+            .await,
+        );
+        let hits = found["hits"].as_array().expect("hits");
+        assert_eq!(hits.len(), 1, "one block holds {query:?}: {found}");
+        let hit = &hits[0];
+        assert_eq!(hit[2], "paragraph", "the hit is a paragraph: {found}");
+        let handle = hit[0].as_str().expect("paragraph handle");
+        assert_eq!(
+            handle.matches('.').count(),
+            2,
+            "a paragraph handle names no sentence: {handle}"
+        );
+        let read = payload(&call(&client, "read", json!({ "from": handle })).await);
+        assert_eq!(
+            flat_text(&read),
+            text,
+            "read from the paragraph hit returns the whole block"
+        );
+    }
+
+    // A title-only match: the words are in the heading and nowhere in the body.
+    let found = payload(
+        &call(
+            &client,
+            "search",
+            json!({ "doc": doc, "query": "Quasar Drift", "limit": 10 }),
+        )
+        .await,
+    );
+    let hits = found["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 1, "the title is the only match: {found}");
+    let hit = &hits[0];
+    assert_eq!(hit[2], "section", "a title hit is a section: {found}");
+    let section = hit[0].as_str().expect("section handle");
+    assert_eq!(
+        section.matches('.').count(),
+        1,
+        "a section handle: {section}"
+    );
+    assert_eq!(
+        found["sections"][section], "Quasar Drift",
+        "the hit section is named: {found}"
+    );
+    let read = payload(&call(&client, "read", json!({ "from": section })).await);
+    assert_eq!(
+        flat_text(&read),
+        "Listed marker: zephyr lane.",
+        "read from the section hit starts at that section"
+    );
+
+    // The prose paragraph above the title still answers with one sentence handle per sentence.
+    let found = payload(
+        &call(
+            &client,
+            "search",
+            json!({ "doc": doc, "query": "prose", "limit": 10 }),
+        )
+        .await,
+    );
+    let hits = found["hits"].as_array().expect("hits");
+    assert_eq!(
+        hits.len(),
+        2,
+        "two prose sentences, no paragraph copy: {found}"
+    );
+    for hit in hits {
+        assert_eq!(hit[2], "sentence", "a prose hit stays a sentence: {found}");
+        assert_eq!(
+            hit[0]
+                .as_str()
+                .expect("sentence handle")
+                .matches('.')
+                .count(),
+            3,
+            "a sentence handle names its sentence"
         );
     }
 

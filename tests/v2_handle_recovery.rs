@@ -481,8 +481,10 @@ async fn merged_and_split_sentences_follow_the_contract_stdio() {
     assert_eq!(flat_text(&retried), "Alpha one.", "{retried}");
     second.cancel().await.expect("second client should stop");
 
-    // Merge: the first old sentence starts the merged sentence. The second starts inside it and
-    // therefore coarsens to the containing paragraph, exactly as the proof contract says.
+    // Merge: the first old sentence starts the merged sentence. The second starts inside it as
+    // the tail of the merged sentence (the "2. Related Work" shape), and the retry still names
+    // the sentence that holds its first character, not the paragraph: a sentence-level remap
+    // that no longer coarsens.
     let state2 = tempfile::tempdir().expect("second state directory should be created");
     let first = start_client(directory.path(), state2.path()).await;
     let opened = v2_open(&first, &merge_path).await;
@@ -499,7 +501,10 @@ async fn merged_and_split_sentences_follow_the_contract_stdio() {
     first.cancel().await.expect("first client should stop");
 
     let second = restart_variant(directory.path(), state2.path(), "tight").await;
-    for (old, expect_paragraph) in [(first_handle, false), (second_handle, true)] {
+    // Both old sentences retry to the merged sentence itself: the first starts it exactly,
+    // the second starts inside it and the retry still names the sentence that holds its first
+    // character.
+    for old in [first_handle, second_handle] {
         let result = v2_read(&second, &old, json!({})).await;
         let error = tool_error(&result);
         assert_eq!(error["error"], "stale_handle", "{error}");
@@ -507,22 +512,68 @@ async fn merged_and_split_sentences_follow_the_contract_stdio() {
             .as_str()
             .expect("merge retry")
             .to_owned();
-        let is_sentence = target
-            .rsplit('.')
-            .next()
-            .is_some_and(|tail| tail.chars().all(|ch| ch.is_ascii_digit()) && tail.len() <= 2);
-        if expect_paragraph {
-            assert!(
-                !is_sentence || target.matches('.').count() == 5,
-                "expected a sentence-shaped merged target or documented paragraph target: {target}"
-            );
-        }
-        let retried = payload(&v2_read(&second, &target, json!({})).await);
-        assert!(
-            strip_ws(&flat_text(&retried)).contains("Alphaone."),
-            "{retried}"
+        assert_eq!(
+            target.matches('.').count(),
+            3,
+            "the tail of a merged sentence retries to the merged sentence itself: {target}"
         );
+        let retried = payload(&v2_read(&second, &target, json!({})).await);
+        assert_eq!(flat_text(&retried), "Alpha one.Beta two.", "{retried}");
     }
+    second.cancel().await.expect("second client should stop");
+}
+
+/// A stale sentence whose leading closer the new segmentation moved to the previous sentence
+/// (the #296 shape) must retry to the new sentence that starts at the old unit's second
+/// character, not to the paragraph both sentences share. The `parajoin` variant removes the
+/// paragraph break that kept the closer out of the previous sentence's terminal cluster, a
+/// whitespace-only change, so the text proof still holds exactly.
+#[tokio::test]
+async fn leading_closer_retries_to_the_sentence_at_the_second_character_stdio() {
+    let directory = tempfile::tempdir().expect("temporary directory should be created");
+    let state = tempfile::tempdir().expect("temporary state directory should be created");
+    // ASCII periods end a sentence only before whitespace or the paragraph end, so a moved
+    // closer cannot be built from Latin text: the invented fixture uses CJK sentences, whose
+    // `。` ends the sentence wherever it stands and whose `）` the terminal cluster absorbs.
+    let document_path = directory.path().join("closer.md");
+    tokio::fs::write(
+        &document_path,
+        "# Closer\n\n## Alpha\n\n甲句结束。\n\n）乙句开始。\n",
+    )
+    .await
+    .expect("fixture should be written");
+
+    let first = start_client(directory.path(), state.path()).await;
+    let opened = v2_open(&first, &document_path).await;
+    let doc = opened["doc"].as_str().expect("doc handle").to_owned();
+    let read = payload(&v2_read(&first, &doc, json!({})).await);
+    assert_eq!(flat_text(&read), "甲句结束。");
+    let closer_handle = read["next"]
+        .as_str()
+        .expect("closer sentence handle")
+        .to_owned();
+    let closer_read = payload(&v2_read(&first, &closer_handle, json!({})).await);
+    assert_eq!(flat_text(&closer_read), "）乙句开始。");
+    first.cancel().await.expect("first client should stop");
+
+    // `parajoin` merges the two paragraphs into one: the closer joins the first sentence's
+    // terminal cluster (`甲句结束。 ）`), so `乙句开始。` is the sentence that starts at the old
+    // unit's second character. Before this fix the retry named the whole paragraph instead.
+    let second = restart_variant(directory.path(), state.path(), "parajoin").await;
+    let result = v2_read(&second, &closer_handle, json!({})).await;
+    let error = tool_error(&result);
+    assert_eq!(error["error"], "stale_handle", "{error}");
+    let target = error["retry"]["from"]
+        .as_str()
+        .expect("closer retry")
+        .to_owned();
+    assert_eq!(
+        target.matches('.').count(),
+        3,
+        "the closer sentence retries to a sentence, not the paragraph: {target}"
+    );
+    let retried = payload(&v2_read(&second, &target, json!({})).await);
+    assert_eq!(flat_text(&retried), "乙句开始。", "{retried}");
     second.cancel().await.expect("second client should stop");
 }
 

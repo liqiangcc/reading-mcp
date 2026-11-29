@@ -149,6 +149,9 @@ pub struct FlatReadView {
     /// The lowercase snake-case `kind` of a whole paragraph returned in sentence mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// Why a whole paragraph came back in sentence mode: the v1 code `cite` reports for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degradation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -174,18 +177,20 @@ impl FlatReadView {
                 title: section.title,
             });
         let item = result.items.into_iter().next();
-        let (at, kind, text) = match item {
+        let (at, kind, degradation, text) = match item {
             Some(item) => (
                 (item.handle != from).then_some(item.handle),
                 item.kind,
+                item.degradation,
                 Some(item.text),
             ),
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
         Self {
             at,
             section,
             kind,
+            degradation,
             text,
             next: result.next,
         }
@@ -722,11 +727,13 @@ mod tests {
                     handle: "d3~9f2c.s12.p4.2".into(),
                     text: "…text…".into(),
                     kind: None,
+                    degradation: None,
                 },
                 ReadReadingItem {
                     handle: "d3~9f2c.s12.p5".into(),
                     text: "…table text…".into(),
                     kind: Some("table".into()),
+                    degradation: Some("requested_sentence_but_non_prose_is_paragraph_only".into()),
                 },
             ],
             sections: vec![ReadReadingSection {
@@ -750,6 +757,7 @@ mod tests {
                 handle: "d3~9f2c.s0.p1.1".into(),
                 text: "a".into(),
                 kind: None,
+                degradation: None,
             })],
             sections: Vec::<SectionView>::new(),
             next: None,
@@ -835,6 +843,7 @@ mod tests {
             handle: handle.into(),
             text: text.into(),
             kind: kind.map(str::to_owned),
+            degradation: None,
         }
     }
 
@@ -885,6 +894,28 @@ mod tests {
             "d3~9f2c.s12.p5",
         );
         assert_eq!(compact(&view), r#"{"kind":"table","text":"cell"}"#);
+    }
+
+    #[test]
+    fn flat_view_carries_the_degradation_next_to_the_kind() {
+        let view = FlatReadView::new(
+            ReadReadingResult {
+                items: vec![ReadReadingItem {
+                    handle: "d3~9f2c.s12.p5".into(),
+                    text: "a coarse paragraph".into(),
+                    kind: Some("paragraph".into()),
+                    degradation: Some("requested_sentence_but_paragraph_is_coarse_only".into()),
+                }],
+                sections: Vec::new(),
+                next: None,
+                anchor: None,
+            },
+            "d3~9f2c.s12.p5",
+        );
+        assert_eq!(
+            compact(&view),
+            r#"{"kind":"paragraph","degradation":"requested_sentence_but_paragraph_is_coarse_only","text":"a coarse paragraph"}"#
+        );
     }
 
     #[test]

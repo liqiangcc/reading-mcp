@@ -210,7 +210,10 @@ cargo test --locked --all-features
 
 Builds base and head and measures them interleaved on one runner: the 121-id PDF sweep corpus
 (open seconds, peak RSS, extracted-text sha), 1,000 `read` and 50 `search` calls on a large EPUB,
-and `source_view` on 20 pages. `scripts/perf-ab.py` computes per-id paired ratios (head over base,
+and `source_view` on 20 pages. The read-path probes interleave at chunk granularity: inside every
+round the base and head sessions stay open side by side and alternate chunks of the calls, so a
+multi-second interference burst covers both sides equally instead of one side's whole round.
+`scripts/perf-ab.py` computes per-id paired ratios (head over base,
 same round, back to back); the reported metric is the median (p95) of those ratios. **The bar is
 one-sided +5%**: only a positive delta beyond +5% fails; an improvement passes and is reported as
 improved. A job whose metrics miss the bar is rerun once (`corpus-recheck` / `readpath-recheck`) and

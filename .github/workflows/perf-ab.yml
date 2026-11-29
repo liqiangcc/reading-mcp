@@ -2,8 +2,9 @@ name: Perf A/B
 
 # Base vs head performance comparison on the same runner: release builds of both commits,
 # the 121-id PDF sweep corpus interleaved base/head five rounds in parallel shards, and the
-# EPUB read/search + source_view latency probes, with per-id (per-round) paired ratios, a 5%
-# bar and one automatic recheck of any job whose metrics miss it.
+# EPUB read/search + source_view latency probes alternating in chunks inside each round, with
+# per-id (per-round) paired ratios, a 5% bar and one automatic recheck of any job whose metrics
+# miss it.
 on:
   workflow_dispatch:
     inputs:

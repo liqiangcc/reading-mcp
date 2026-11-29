@@ -159,7 +159,7 @@ fn block_texts(document: &reading_mcp::domain::Document) -> Vec<String> {
 #[tokio::test]
 async fn epub_pre_with_one_div_per_line_keeps_line_breaks() {
     let document = EpubParser::new(ArchiveLimits::default())
-        .parse(epub_resource(build_epub_fixture_with_chapter(
+        .parse(epub_resource(build_epub_fixture_with_pre_chapter(
             r#"<h1 id="chapter">Listings</h1>
 <pre id="listing"><code><div>width = 3;</div>
 <div>height = width * 2;</div>
@@ -653,7 +653,7 @@ fn build_epub_fixture_with_chapter(title: &str, chapter: &str, chapter_body: &st
 }
 
 fn build_epub_fixture() -> Vec<u8> {
-    build_epub_fixture_with_chapter(
+    build_epub_fixture_with_pre_chapter(
         r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
 <h1 id="chapter">Visible Chapter</h1>
 <p id="p1">Opening paragraph.</p>
@@ -662,7 +662,7 @@ fn build_epub_fixture() -> Vec<u8> {
     )
 }
 
-fn build_epub_fixture_with_chapter(chapter: &str) -> Vec<u8> {
+fn build_epub_fixture_with_pre_chapter(chapter: &str) -> Vec<u8> {
     build_zip(&[
         ("mimetype", "application/epub+zip"),
         (

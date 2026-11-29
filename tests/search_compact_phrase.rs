@@ -6,8 +6,7 @@
 //!
 //! Every fixture phrase is invented text of the same shape as the study's variants.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use serde_json::{Value, json};
 use v2_mcp::{call, flat_text, payload, start_client, v2_open};

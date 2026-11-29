@@ -17,7 +17,14 @@ use super::{
 /// instead of by count. The same bytes segment into different sentence ranges for every media
 /// type - EPUB, HTML, Markdown, plain text and PDF alike - so every stored document re-segments
 /// and every handle minted at v3 answers `stale_handle`.
-pub const TEXT_SEGMENTATION_VERSION: &str = "text-segmentation/v4";
+///
+/// v4 -> v5 is the deploy-time bump for the D3 segmentation work: #301 keeps the fullwidth and
+/// halfwidth full stops `．`/`｡` ending a CJK sentence (with a following closer), #321 makes a
+/// terminal mark before a comma and a terminal after a closer not end a sentence, and #309 (`ep7`)
+/// cuts a quote or list item that holds paragraphs into one block per paragraph. The same bytes
+/// segment into different ranges for every media type, so every stored document re-segments and
+/// every handle minted at v4 answers `stale_handle`.
+pub const TEXT_SEGMENTATION_VERSION: &str = "text-segmentation/v5";
 pub const TEXT_UNIT_ID_VERSION: &str = "text-unit-id/v1";
 
 /// The PDF-only sentence rules layer (PDF-6g, #232): `et al.` stays inside its sentence
@@ -38,7 +45,14 @@ pub const TEXT_UNIT_ID_VERSION: &str = "text-unit-id/v1";
 /// fails closed; the bump is also in every document's ingest fingerprint, so a stored PDF
 /// re-segments on first access. EPUB and Markdown handles move only with
 /// `TEXT_SEGMENTATION_VERSION`.
-pub const PDF_SENTENCE_RULES_VERSION: &str = "pdf-sentence-rules/v2";
+///
+/// v2 -> v3 is the deploy-time bump for the D3 PDF guard work: #315 (`pdg3`) stops a references
+/// block from reading as a masthead and requires a strong marker for one, and #316 (`pdg4`) stops a
+/// name that repeats across the document from reading as glue. Both are PDF-only narrowings of the
+/// #139 fallback guard, so the same bytes segment into different units inside PDF paragraphs and
+/// every PDF handle minted at v2 fails closed; the bump is also in every document's ingest
+/// fingerprint, so a stored PDF re-segments on first access.
+pub const PDF_SENTENCE_RULES_VERSION: &str = "pdf-sentence-rules/v3";
 
 const TEXT_UNIT_ID_DOMAIN: &[u8] = b"reading-mcp/text-unit-id/v1\0";
 

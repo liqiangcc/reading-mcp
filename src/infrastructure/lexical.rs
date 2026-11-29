@@ -9,7 +9,16 @@ use crate::domain::{
     TextUnit,
 };
 
-pub(crate) const LEXICAL_SEARCH_INDEX_VERSION: &str = "lexical-scan/v1";
+/// The lexical scan's version, reported as the search index version and part of the open-result key
+/// (`index_version`). It covers the candidate set and the ranking, not the tokenizer: a bump makes
+/// every stored open result a miss once and re-indexes, with no re-extraction, no re-ingest and no
+/// handle change.
+///
+/// v1 -> v2 is the deploy-time bump for the D3 search work: #324 (`sr4`) reports the true count of
+/// matching units and spreads a page's hits across sections (the best hit of every section first),
+/// which changes both the scan and the ranking, and #327 (`sr3`) adds the compacted phrase
+/// candidate.
+pub(crate) const LEXICAL_SEARCH_INDEX_VERSION: &str = "lexical-scan/v2";
 pub(crate) const MAX_SNIPPET_CHARS: usize = 320;
 
 #[derive(Clone, Debug)]

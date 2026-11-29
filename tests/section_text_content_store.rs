@@ -28,7 +28,7 @@ const MARKDOWN: &str = "# Operating Systems\n\nCore concepts of the book.\n\n## 
 /// The JSON a `main`-era repository writes for [`standalone_document`]: every section carries its
 /// text inline and no `content_store` key exists.
 const STANDALONE_INLINE_JSON: &str = concat!(
-    r#"{"normalization_version":"reading-mcp-normalization/v11","#,
+    r#"{"normalization_version":"reading-mcp-normalization/v12","#,
     r#""id":"doc:standalone","source":"memory:standalone.md","title":"Standalone","#,
     r#""media_type":"text/markdown","content_hash":"sha256:standalone","#,
     r#""metadata":{"k":"v"},"root_sections":[{"id":"section://standalone","#,

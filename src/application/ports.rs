@@ -28,7 +28,15 @@ use super::text_unit_stream::{SectionStreamPlan, StreamUnit, plan_section_stream
 /// complete but is partial. It is part of the store contract because the v2 readers resolve it.
 pub const INGEST_IN_PROGRESS_FINGERPRINT: &str = "chunked-ingest/in-progress";
 
-pub const LEXICAL_TOKENIZER_VERSION: &str = "lexical-tokenizer/v1";
+/// The tokenizer's version. It is named in every search result and in the open-result key
+/// (`tokenizer_version`), so a bump makes every stored open result a miss once; it never
+/// re-extracts, re-ingests or renumbers a handle.
+///
+/// v1 -> v2 is the deploy-time bump for the D3 search work: #319 (`sr2`) folds a Traditional
+/// character and its Simplified spelling to one token (the Han fold), and #327 (`sr3`) width-folds
+/// fullwidth Latin and digits and compacts whitespace and punctuation so a phrase matches across
+/// spaces, width and quote style.
+pub const LEXICAL_TOKENIZER_VERSION: &str = "lexical-tokenizer/v2";
 pub const LEGACY_SEARCH_TOKENIZER_VERSION: &str = "legacy-search-tokenizer/unversioned";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

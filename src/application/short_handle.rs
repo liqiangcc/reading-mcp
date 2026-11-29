@@ -492,7 +492,7 @@ mod tests {
     }
 
     /// PDF-6g: a non-PDF checksum is byte-identical to the formula every handle was minted
-    /// with (sha256 of `id | hash | text-segmentation/v4`, first 4 hex digits).
+    /// with (sha256 of `id | hash | text-segmentation/v5`, first 4 hex digits).
     #[test]
     fn a_non_pdf_checksum_keeps_the_exact_bytes_it_always_hashed() {
         for media_type in [
@@ -507,7 +507,7 @@ mod tests {
                     &NormalizedDocumentHash("sha256:aaaa".into()),
                     &MediaType(media_type.into()),
                 ),
-                "7bfc",
+                "630f",
                 "media type {media_type}"
             );
         }
@@ -523,7 +523,7 @@ mod tests {
             &NormalizedDocumentHash("sha256:aaaa".into()),
             &MediaType("application/pdf".into()),
         );
-        assert_eq!(pdf, "65a7");
+        assert_eq!(pdf, "86ff");
         assert_ne!(
             pdf,
             handle_checksum(

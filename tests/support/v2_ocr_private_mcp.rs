@@ -107,7 +107,7 @@ async fn startup_cache_identity_and_corruption_rejection() {
         let package = evidence.runtime_identity.runtime_package.as_ref().unwrap();
         assert_eq!(
             package.manifest_sha256,
-            format!("{:x}", Sha256::digest(std::fs::read(manifest).unwrap()))
+            reading_mcp::hex::hex_lower(Sha256::digest(std::fs::read(manifest).unwrap()))
         );
         assert_eq!(evidence.runtime_identity.config.operator_revision, revision);
         let events: Vec<Value> = std::fs::read_to_string(log)

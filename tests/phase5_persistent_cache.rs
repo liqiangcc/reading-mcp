@@ -26,7 +26,10 @@ async fn parsed_entries_are_written_under_the_parsed_v2_directory() {
         .expect("fixture should parse");
     let key = ParsedCacheKey {
         final_source: resource.final_source.clone(),
-        raw_sha256: format!("sha256:{:x}", Sha256::digest(&resource.bytes)),
+        raw_sha256: format!(
+            "sha256:{}",
+            reading_mcp::hex::hex_lower(Sha256::digest(&resource.bytes))
+        ),
         normalization_version: NORMALIZATION_VERSION.into(),
         ocr_fingerprint: "ocr-disabled/v1".into(),
     };
@@ -84,7 +87,10 @@ async fn persistent_raw_and_parsed_caches_survive_adapter_recreation() {
         .expect("fixture should parse");
     let key = ParsedCacheKey {
         final_source: resource.final_source.clone(),
-        raw_sha256: format!("sha256:{:x}", Sha256::digest(&resource.bytes)),
+        raw_sha256: format!(
+            "sha256:{}",
+            reading_mcp::hex::hex_lower(Sha256::digest(&resource.bytes))
+        ),
         normalization_version: NORMALIZATION_VERSION.into(),
         ocr_fingerprint: "ocr-disabled/v1".into(),
     };

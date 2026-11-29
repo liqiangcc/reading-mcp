@@ -234,7 +234,7 @@ pub(crate) fn paragraph_text_unit_id(
     hash_usize(&mut hasher, range.start());
     hash_usize(&mut hasher, range.end());
     hash_text(&mut hasher, TEXT_SEGMENTATION_VERSION);
-    TextUnitId(format!("tu1:{:x}", hasher.finalize()))
+    TextUnitId(format!("tu1:{}", crate::hex::hex_lower(hasher.finalize())))
 }
 
 pub(crate) fn sentence_text_unit_id(
@@ -256,7 +256,7 @@ pub(crate) fn sentence_text_unit_id(
     hash_usize(&mut hasher, range.start());
     hash_usize(&mut hasher, range.end());
     hash_text(&mut hasher, TEXT_SEGMENTATION_VERSION);
-    TextUnitId(format!("tu1:{:x}", hasher.finalize()))
+    TextUnitId(format!("tu1:{}", crate::hex::hex_lower(hasher.finalize())))
 }
 
 fn hash_text(hasher: &mut Sha256, value: &str) {

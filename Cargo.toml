@@ -36,14 +36,15 @@ scraper = "0.27"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "0.0.29"
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 url = "2"
 unicode-normalization = "=0.1.25"
-zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+unicode-properties = "=0.1.4"
+zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 encoding_rs = "0.8"
-flate2 = { version = "1", default-features = false }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 
 # The integration tests: `tests/it.rs` holds a `#[path]` module declaration per test file.

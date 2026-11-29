@@ -30,6 +30,7 @@ impl SearchIndex for NoopSearchIndex {
         Ok(LexicalScanResult {
             hits: vec![],
             total: 0,
+            relaxed: false,
         })
     }
 }

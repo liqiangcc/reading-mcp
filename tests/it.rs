@@ -223,6 +223,9 @@ mod release_hardening;
 #[path = "release_http.rs"]
 mod release_http;
 
+#[path = "search_compact_phrase.rs"]
+mod search_compact_phrase;
+
 #[path = "search_han_fold.rs"]
 mod search_han_fold;
 

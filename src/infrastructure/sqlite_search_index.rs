@@ -5,7 +5,7 @@ use async_trait::async_trait;
 
 use super::lexical::{
     LEXICAL_SEARCH_INDEX_VERSION, LexicalQuery, MAX_SNIPPET_CHARS, diversity_permutation,
-    fold_lower, match_snippet, score_lowered, text_unit_location,
+    fold_lower, match_snippet, score_with_query, text_unit_location,
 };
 use super::sqlite::{
     MatchMode, ScanOptions, ScannedUnitHit, SqliteDocumentRepository, SqliteTextUnitIndex,
@@ -257,11 +257,12 @@ fn collect_section_hits(
     let score = match mode {
         MatchMode::Strict => {
             if query.strict_match(&section.title, &lowered) {
-                Some(score_lowered(
+                Some(score_with_query(
+                    query,
                     &lowered,
-                    &query.raw_lowered,
                     SearchHitKind::Section,
                     query.token_count(),
+                    None,
                 ))
             } else {
                 None
@@ -270,11 +271,12 @@ fn collect_section_hits(
         MatchMode::Relaxed => {
             let matched = query.relaxed_count(&section.title, &lowered);
             if matched > 0 {
-                Some(score_lowered(
+                Some(score_with_query(
+                    query,
                     &lowered,
-                    &query.raw_lowered,
                     SearchHitKind::Section,
                     matched,
+                    None,
                 ))
             } else {
                 None
@@ -532,6 +534,7 @@ impl SqliteSearchIndex {
             return Ok(LexicalScanResult {
                 hits: vec![],
                 total: 0,
+                relaxed: false,
             });
         }
         // A caller that has no document in hand (a standalone index, a test) loads it here, light:
@@ -572,6 +575,7 @@ impl SqliteSearchIndex {
             return Ok(LexicalScanResult {
                 hits: vec![],
                 total: 0,
+                relaxed: false,
             });
         }
         let Some(lexical) = LexicalQuery::new(query) else {
@@ -593,7 +597,9 @@ impl SqliteSearchIndex {
             )
             .await?;
         // Strict all-token matching is authoritative. Only a zero-hit multi-token query falls back to
-        // the any-token ranking; single-token queries never relax.
+        // the any-token ranking; single-token queries never relax. The result says when the
+        // fallback ran: a relaxed answer silently ignores the unmatched query tokens otherwise.
+        let mut relaxed = false;
         if result.0.is_empty() && lexical.token_count() > 1 {
             result = self
                 .scan_pass(
@@ -606,12 +612,14 @@ impl SqliteSearchIndex {
                     options,
                 )
                 .await?;
+            relaxed = true;
         }
         // The hits are already diversity-ordered and truncated inside the pass, in the same total
         // order `compare_hits` would give them round by round.
         Ok(LexicalScanResult {
             hits: result.0,
             total: result.1,
+            relaxed,
         })
     }
 }

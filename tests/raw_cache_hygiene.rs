@@ -19,7 +19,7 @@ use tempfile::tempdir;
 const MIB: u64 = 1024 * 1024;
 
 fn key(source: &DocumentSource) -> String {
-    format!("{:x}", Sha256::digest(source.0.as_bytes()))
+    reading_mcp::hex::hex_lower(Sha256::digest(source.0.as_bytes()))
 }
 
 fn resource(source: &DocumentSource, bytes: Vec<u8>) -> RetrievedResource {

@@ -180,7 +180,7 @@ impl OcrRuntimeIdentity {
             retry_policy,
             inspection_policy,
             dependencies,
-            sha256: format!("sha256:{:x}", Sha256::digest(bytes)),
+            sha256: format!("sha256:{}", crate::hex::hex_lower(Sha256::digest(bytes))),
             runtime_package,
         })
     }
@@ -293,7 +293,7 @@ mod tests {
         let old = serde_json::to_vec(&(seed.config.clone(), sorted)).unwrap();
         assert_ne!(
             built.sha256,
-            format!("sha256:{:x}", Sha256::digest(old)),
+            format!("sha256:{}", crate::hex::hex_lower(Sha256::digest(old))),
             "pre-retry identity must miss the new cache namespace"
         );
         for index in 0..seed.dependencies.len() {
@@ -542,8 +542,10 @@ impl super::Document {
             .ok_or("OCR original binding map missing")?;
         use sha2::{Digest, Sha256};
         let digest = format!(
-            "sha256:{:x}",
-            Sha256::digest(serde_json::to_vec(&map).map_err(|e| e.to_string())?)
+            "sha256:{}",
+            crate::hex::hex_lower(Sha256::digest(
+                serde_json::to_vec(&map).map_err(|e| e.to_string())?
+            ))
         );
         if derivation.binding_map_sha256.as_ref() != Some(&digest)
             || derivation.evidence_blob.as_ref() != self.metadata.get("ocr_evidence_blob")

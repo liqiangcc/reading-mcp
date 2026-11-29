@@ -284,6 +284,15 @@ pub struct SearchView {
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub sections: Map<String, Value>,
     pub hits: Vec<Value>,
+    /// Whether the strict all-token query matched nothing and the hits are the relaxed any-token
+    /// ranking. Absent for a strict answer; present and `true` when some query tokens never
+    /// matched, so a caller is never shown silently partial results.
+    #[serde(skip_serializing_if = "is_false")]
+    pub relaxed: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl From<SearchReadingResult> for SearchView {
@@ -295,6 +304,7 @@ impl From<SearchReadingResult> for SearchView {
         Self {
             total: result.total,
             sections,
+            relaxed: result.relaxed,
             hits: result
                 .hits
                 .into_iter()
@@ -1303,10 +1313,27 @@ mod tests {
                 snippet: "寶玉".into(),
                 kind: SearchCandidateKind::Sentence,
             }],
+            relaxed: false,
         });
         assert_eq!(
             compact(&view),
             r#"{"total":1,"hits":[["d3~9f2c.s1.p2.3","寶玉","sentence"]]}"#
+        );
+
+        // A relaxed answer says so; a strict one carries no flag at all.
+        let view = SearchView::from(SearchReadingResult {
+            total: 1,
+            sections: Vec::new(),
+            hits: vec![SearchReadingHit {
+                handle: "d3~9f2c.s1.p2.3".into(),
+                snippet: "寶玉".into(),
+                kind: SearchCandidateKind::Sentence,
+            }],
+            relaxed: true,
+        });
+        assert_eq!(
+            compact(&view),
+            r#"{"total":1,"hits":[["d3~9f2c.s1.p2.3","寶玉","sentence"]],"relaxed":true}"#
         );
     }
 

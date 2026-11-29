@@ -236,6 +236,10 @@ pub struct LexicalSearchHit {
 pub struct LexicalScanResult {
     pub hits: Vec<LexicalSearchHit>,
     pub total: usize,
+    /// Whether the strict all-token pass matched nothing and these hits are the relaxed any-token
+    /// ranking: some query tokens never matched. The fallback is all-or-nothing, so one flag
+    /// describes the whole result.
+    pub relaxed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -497,7 +501,10 @@ pub trait SourceViewRenderer: Send + Sync {
                 path.display()
             ))
         })?;
-        let actual = format!("sha256:{:x}", sha2::Sha256::digest(&bytes));
+        let actual = format!(
+            "sha256:{}",
+            crate::hex::hex_lower(sha2::Sha256::digest(&bytes))
+        );
         if actual != expected_source_sha256 {
             return Err(ApplicationError::StaleLocator(format!(
                 "raw content hash changed from {expected_source_sha256} to {actual}"

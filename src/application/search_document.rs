@@ -59,6 +59,10 @@ pub struct SearchDocumentResult {
     /// that cannot count matches reports the page size here.
     pub total: usize,
     pub hits: Vec<LocatedSearchHit>,
+    /// Whether the hits come from the relaxed any-token pass: the strict all-token query matched
+    /// nothing, so some query tokens never matched and the result says so instead of silently
+    /// ranking the others.
+    pub relaxed: bool,
 }
 
 pub struct SearchDocumentUseCase {
@@ -135,7 +139,7 @@ impl SearchDocumentUseCase {
             None => Arc::new(DerivedTextUnits::new(Arc::clone(&document))),
         };
 
-        let (hits, total) = if self.search_index.supports_precise_lexical_candidates() {
+        let (hits, total, relaxed) = if self.search_index.supports_precise_lexical_candidates() {
             self.precise_hits(
                 &document,
                 &view,
@@ -157,13 +161,15 @@ impl SearchDocumentUseCase {
                 .await?;
             // A legacy index has no match count; the page size is the only number it can report.
             let total = hits.len();
-            (hits, total)
+            // And it reports no pass, so its hits never claim the relaxed one.
+            (hits, total, false)
         };
 
         Ok(SearchDocumentResult {
             document_id: command.document_id,
             tokenizer_version: tokenizer_version.into(),
             total,
+            relaxed,
             hits,
         })
     }
@@ -176,7 +182,7 @@ impl SearchDocumentUseCase {
         limit: usize,
         normalized_document_hash: &NormalizedDocumentHash,
         units: &dyn TextUnitIndex,
-    ) -> Result<(Vec<LocatedSearchHit>, usize), ApplicationError> {
+    ) -> Result<(Vec<LocatedSearchHit>, usize, bool), ApplicationError> {
         let expected_tokenizer_version = self.search_index.tokenizer_version();
         // The scan runs on the document this call already holds: one load per `search_document`.
         let scan = match self
@@ -194,6 +200,7 @@ impl SearchDocumentUseCase {
             Err(error) => return Err(error),
         };
         let scan_total = scan.total;
+        let scan_relaxed = scan.relaxed;
         let index_hits = scan.hits;
 
         let mut texts = match self.text_unit_index {
@@ -247,7 +254,7 @@ impl SearchDocumentUseCase {
                 text_locator: resolved.locator,
             });
         }
-        Ok((hits, scan_total))
+        Ok((hits, scan_total, scan_relaxed))
     }
 
     async fn legacy_hits(

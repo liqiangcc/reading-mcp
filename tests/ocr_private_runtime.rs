@@ -44,7 +44,7 @@ async fn archived_runtime_runs_rust_parser_and_persists_exact_f07() {
         .with_ocr_identity(identity.clone())
         .with_evidence_store(store.clone());
     let bytes = std::fs::read("tests/fixtures/scanned_pdf/pdf/F07.pdf").unwrap();
-    let raw_hash = format!("{:x}", Sha256::digest(&bytes));
+    let raw_hash = reading_mcp::hex::hex_lower(Sha256::digest(&bytes));
     let source = DocumentSource("file:///frozen/F07.pdf".into());
     let document = tokio::time::timeout(
         std::time::Duration::from_secs(60),
@@ -224,7 +224,7 @@ async fn archived_runtime_resumes_interrupted_f05_without_repeating_pages() {
     let evidence = Arc::new(FileOcrEvidenceStore::new(directory.path().join("evidence")));
     let checkpoint_dir = directory.path().join("checkpoints");
     let bytes = std::fs::read("tests/fixtures/scanned_pdf/pdf/F05.pdf").unwrap();
-    let raw_hash = format!("{:x}", Sha256::digest(&bytes));
+    let raw_hash = reading_mcp::hex::hex_lower(Sha256::digest(&bytes));
     let meta = MetaIdentity {
         original_sha256: raw_hash.clone(),
         runtime_identity_sha256: identity.sha256.clone(),

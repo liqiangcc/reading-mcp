@@ -126,7 +126,10 @@ impl CachingParser {
     fn cache_key(&self, resource: &RetrievedResource) -> ParsedCacheKey {
         ParsedCacheKey {
             final_source: resource.final_source.clone(),
-            raw_sha256: format!("sha256:{:x}", Sha256::digest(&resource.bytes)),
+            raw_sha256: format!(
+                "sha256:{}",
+                crate::hex::hex_lower(Sha256::digest(&resource.bytes))
+            ),
             normalization_version: if resource.media_type.is_pdf() {
                 self.pdf_namespace
                     .as_ref()

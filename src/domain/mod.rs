@@ -72,7 +72,7 @@ impl DocumentId {
         hasher.update(b"\0");
         hasher.update(content_hash.0.as_bytes());
         let digest = hasher.finalize();
-        DocumentId(format!("doc:sha256:{digest:x}"))
+        DocumentId(format!("doc:sha256:{}", crate::hex::hex_lower(digest)))
     }
 }
 
@@ -113,7 +113,7 @@ impl ContentHash {
     /// The content hash of raw bytes: `sha256:` followed by the lowercase hex digest.
     pub fn of_bytes(bytes: &[u8]) -> Self {
         let digest = Sha256::digest(bytes);
-        ContentHash(format!("sha256:{digest:x}"))
+        ContentHash(format!("sha256:{}", crate::hex::hex_lower(digest)))
     }
 }
 

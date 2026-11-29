@@ -51,6 +51,9 @@ pub struct SearchReadingResult {
     /// The sections named by the hits, in first-hit order: (section handle, title).
     pub sections: Vec<(String, String)>,
     pub hits: Vec<SearchReadingHit>,
+    /// Whether the strict all-token query matched nothing and the hits are the relaxed any-token
+    /// ranking: some query tokens never matched. `false` when every hit is strict.
+    pub relaxed: bool,
 }
 
 pub struct SearchReadingUseCase {
@@ -188,6 +191,7 @@ impl SearchReadingUseCase {
         Ok(SearchReadingResult {
             total: found.total,
             sections,
+            relaxed: found.relaxed,
             hits,
         })
     }

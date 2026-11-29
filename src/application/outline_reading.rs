@@ -255,7 +255,7 @@ fn outline_check(scope_key: &str, depth: usize) -> String {
     hasher.update(scope_key.as_bytes());
     hasher.update(b"|");
     hasher.update(depth.to_string().as_bytes());
-    let hex = format!("{:x}", hasher.finalize());
+    let hex = crate::hex::hex_lower(hasher.finalize());
     hex[..OUTLINE_CHECK_DIGITS].to_owned()
 }
 

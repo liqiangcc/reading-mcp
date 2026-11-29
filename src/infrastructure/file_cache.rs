@@ -556,7 +556,7 @@ fn parsed_key(key: &ParsedCacheKey) -> String {
 }
 
 fn digest_key(value: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(value))
+    crate::hex::hex_lower(Sha256::digest(value))
 }
 
 fn cache_io_error(path: &Path, error: std::io::Error) -> ApplicationError {

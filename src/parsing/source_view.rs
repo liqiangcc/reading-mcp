@@ -416,7 +416,7 @@ impl SourceViewRenderer for PdfSourceViewRenderer {
         // parser's lazy reads below can produce one render of mixed bytes — the
         // map holds no snapshot. The next call hashes the file again and fails
         // closed.
-        let actual = format!("sha256:{:x}", Sha256::digest(&map[..]));
+        let actual = format!("sha256:{}", crate::hex::hex_lower(Sha256::digest(&map[..])));
         if actual != expected_source_sha256 {
             return Err(ApplicationError::StaleLocator(format!(
                 "raw content hash changed from {expected_source_sha256} to {actual}"

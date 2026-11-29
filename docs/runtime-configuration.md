@@ -231,6 +231,7 @@ READING_MCP_RESOLVE_LANDING_PAGES=off   关闭；行为与未引入解析时逐�
 | `READING_MCP_SEARCH_CACHE_MIB` | 48 | 搜索扫描保留的单个文档 section 文本缓存上限（MiB），0 关闭缓存 |
 | `READING_MCP_SEARCH_THREADS` | `min(available_parallelism, 4)` | 单个文档搜索扫描的线程数，1 表示串行 |
 | `READING_MCP_SCAN_PREWARM` | `1` | 打开文档后在后台预热上述 section 文本缓存；`0`/`off` 关闭 |
+| `READING_MCP_SEARCH_PREWARM_BUDGET_MS` | 250 | 后台预热的时间预算（毫秒）；`0` 不预热，效果与关闭 `READING_MCP_SCAN_PREWARM` 相同；必须是非负整数，否则启动时报错 |
 
 source-view 还会在 `<state>/cache/source-view` 保留按内容 hash、页码、DPI、全部渲染预算/格式和
 renderer 版本键控的已渲染页；缓存项单文件原子改名写入，启动清理中断临时文件，并按访问时间淘汰到
@@ -263,7 +264,7 @@ revalidating 检索路径。其余来源仍按今天的方式把字节暂存到�
 预热在 `open` 的结果产生之后才开始，不阻塞也不改变任何工具输出：结果与预热关闭时逐字节相同。它每次只持连接锁读一个
 section，读到即释放，前台读取可与之交错；文档超过缓存上限、缓存关闭、缓存槽被其他文档占用时立即停止。
 预热不抢占其他文档已缓存的文本：缓存槽为空或已是该文档时才填充，其余情况交由第一次搜索按原有方式替换。
-`0`/`false`/`no`/`off` 关闭预热，其他取值在启动时报错。`READING_MCP_TELEMETRY` 打开时，每次预热向 stderr
+预热受 `READING_MCP_SEARCH_PREWARM_BUDGET_MS` 限时（默认 250 毫秒，`0` 表示不预热），每读一个 section 前先让出给前台请求；含超大 section 的文档不预热。`0`/`false`/`no`/`off` 关闭预热，其他取值在启动时报错。`READING_MCP_TELEMETRY` 打开时，每次预热向 stderr
 输出一条 `scan_prewarm` 事件，带 `sections`、`duration_ms` 与 `success`。
 
 `READING_MCP_SEARCH_THREADS` 只影响文本不少于 1 MiB 且已缓存的文档：SQLite 读取始终留在连接的线程上，
@@ -307,58 +308,6 @@ worker 线程只做 section 预筛与段落/句子打分，各自保留自己的
 ## MCP Response Budget
 
 资源预算限制“输入和规范化文档能有多大”；Response Budget 独立限制“一次 MCP Tool 调用最多返回多少”。这两个边界不能互相替代。
-
-### `read_document` / `get_context`
-
-正文类 legacy Tool：
-
-```text
-默认 max_chars = 32000
-服务端硬上限   = 64000
-```
-
-`read_document` 的 SectionTreeReadStream 若超出页预算，会返回 `ReadCursor` continuation；`get_context` 当前仍是 legacy bounded Section-neighbor response。
-
-### `get_text_units`
-
-TextUnit enumeration 有独立双预算：
-
-```text
-max_items default = 32
-max_items max     = 256
-
-max_chars default = 32768
-max_chars max     = 65536
-```
-
-`max_chars` 只预算 item 的 canonical text。TextUnit 是 enumeration 原子项：
-
-```text
-单个 Paragraph/Sentence > max_chars
-→ RESOURCE_LIMIT_EXCEEDED
-```
-
-不会为了满足 response budget 截断一个 TextUnit 然后继续沿用同一个 TextLocator。
-
-页尚未结束时返回：
-
-```text
-complete = false
-next_cursor = text-unit-cursor/v1
-```
-
-terminal page：
-
-```text
-complete = true
-next_cursor = null
-```
-
-`preserve_source` 可在 terminal page 宣称 `section_complete=true`，前提是 all-source coverage 完整；`eligible_only` 按契约不会宣称 all-source completion。
-
-### `get_document_structure`
-
-结构 Tool 不返回正文，但结构本身也可能很大，因此单次响应最多返回 1,000 个 `SectionNode`。`max_depth` 仍用于主动缩小结构深度；若服务端节点预算导致树被截断，响应返回 `truncated=true`。
 
 这些限制属于 Application/MCP 输出边界，而不是 Parser、Repository 或 Domain 职责。目标是确保：
 

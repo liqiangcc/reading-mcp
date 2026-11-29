@@ -282,39 +282,48 @@ fn collect_content(
         if has_native_body_block_ancestor(element) {
             continue;
         }
-        let text = match tag {
-            "pre" => element
-                .text()
-                .collect::<Vec<_>>()
-                .join("")
-                .trim()
-                .to_string(),
-            "table" => normalized_table_text(element)?,
-            _ => normalized_element_text(element),
+        let texts = match tag {
+            "pre" => vec![
+                element
+                    .text()
+                    .collect::<Vec<_>>()
+                    .join("")
+                    .trim()
+                    .to_string(),
+            ],
+            // One block per table row, so a row boundary is visible in the read stream and an
+            // empty cell keeps its column position as an empty field.
+            "table" => normalized_table_rows(element)?,
+            _ => vec![normalized_element_text(element)],
         };
-        if text.is_empty() {
-            continue;
-        }
-        let text = if kind == NormalizedBlockKind::ListItem {
-            match ordered_list_ordinal_prefix(element, &text) {
-                Some(prefix) => format!("{prefix}{text}"),
-                None => text,
+        // A table yields several blocks for one element: only the first of them carries the
+        // element's own anchor, so one native location is never claimed twice.
+        let mut anchor = element.value().attr("id").map(str::to_string);
+        for text in texts {
+            if text.is_empty() {
+                continue;
             }
-        } else {
-            text
-        };
+            let text = if kind == NormalizedBlockKind::ListItem {
+                match ordered_list_ordinal_prefix(element, &text) {
+                    Some(prefix) => format!("{prefix}{text}"),
+                    None => text,
+                }
+            } else {
+                text
+            };
 
-        body_ordinal += 1;
-        let block = NativeBodyBlock {
-            kind,
-            text,
-            anchor: element.value().attr("id").map(str::to_string),
-            source_ordinal: body_ordinal,
-        };
-        if let Some(current) = events.last_mut() {
-            current.body.push(block);
-        } else {
-            preamble.push(block);
+            body_ordinal += 1;
+            let block = NativeBodyBlock {
+                kind,
+                text,
+                anchor: anchor.take(),
+                source_ordinal: body_ordinal,
+            };
+            if let Some(current) = events.last_mut() {
+                current.body.push(block);
+            } else {
+                preamble.push(block);
+            }
         }
     }
 
@@ -637,18 +646,46 @@ fn normalized_element_text(element: ElementRef<'_>) -> String {
     collapse_whitespace(&element.text().collect::<Vec<_>>().join(""))
 }
 
-fn normalized_table_text(element: ElementRef<'_>) -> Result<String, ApplicationError> {
+/// One line per `<tr>`, cells joined by ` | `. An empty cell stays an empty field, so column
+/// positions survive; a table with no row at all keeps its whole text as one line.
+fn normalized_table_rows(element: ElementRef<'_>) -> Result<Vec<String>, ApplicationError> {
+    let rows = selector("tr")?;
     let cells = selector("th, td")?;
-    let values = element
-        .select(&cells)
-        .map(normalized_element_text)
-        .filter(|value| !value.is_empty())
-        .collect::<Vec<_>>();
-    if values.is_empty() {
-        Ok(normalized_element_text(element))
-    } else {
-        Ok(values.join(" "))
+    let table_id = element.id();
+    let mut lines = Vec::new();
+    for row in element.select(&rows) {
+        // A nested table's rows belong to that table, not to this one.
+        if nearest_element_named(row, "table").map(|table| table.id()) != Some(table_id) {
+            continue;
+        }
+        let row_id = row.id();
+        let mut fields = Vec::new();
+        for cell in row.select(&cells) {
+            if nearest_element_named(cell, "tr").map(|row| row.id()) == Some(row_id) {
+                fields.push(normalized_element_text(cell));
+            }
+        }
+        if fields.is_empty() || fields.iter().all(String::is_empty) {
+            continue;
+        }
+        lines.push(fields.join(" | ").trim().to_string());
     }
+    if lines.is_empty() {
+        let whole = normalized_element_text(element);
+        return Ok(if whole.is_empty() {
+            Vec::new()
+        } else {
+            vec![whole]
+        });
+    }
+    Ok(lines)
+}
+
+fn nearest_element_named<'a>(element: ElementRef<'a>, name: &str) -> Option<ElementRef<'a>> {
+    element
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|ancestor| ancestor.value().name() == name)
 }
 
 fn collapse_whitespace(value: &str) -> String {

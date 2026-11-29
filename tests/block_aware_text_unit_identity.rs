@@ -49,7 +49,7 @@ async fn native_block_v1_evidence_drives_v2_paragraph_and_sentence_policy() {
             "Quote one.Quote two.",
             "Item one. Item two.",
             "code. next.",
-            "A. B.",
+            "A. | B.",
         ]
     );
 

@@ -123,7 +123,7 @@ impl ReadingMcpServer {
     }
 
     #[tool(
-        description = "Read in order; from is a document/section/paragraph/sentence handle or next. One sentence per call unless max_chars or back; back anchors. Unsplittable paragraphs come back whole with kind and degradation; textless sections answer empty_section. Follow next."
+        description = "Read in order; from is a document/section/paragraph/sentence handle or next. One sentence per call unless max_chars/back; back anchors. Unsplittable paragraphs come back whole with kind and degradation; textless sections answer empty_section. Follow next."
     )]
     async fn read(
         &self,
@@ -264,7 +264,7 @@ impl ReadingMcpServer {
     }
 
     #[tool(
-        description = "Search one opened book: ranked [sentence handle, snippet] hits with their sections. Pass a hit's handle to read."
+        description = "Search the opened book: ranked [handle, snippet, kind] hits with sections. kind is sentence, paragraph or section; all read."
     )]
     async fn search(
         &self,

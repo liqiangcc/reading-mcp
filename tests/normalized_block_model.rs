@@ -243,6 +243,58 @@ async fn epub_blocks_are_remapped_to_reconciled_section_identity_and_native_loca
 }
 
 #[tokio::test]
+async fn epub_note_marker_spaces_are_removed() {
+    let document = HtmlParser
+        .parse(html_resource(
+            r##"<html><body>
+<h1>Chapter</h1>
+<p id="glued">（见附注）<a href="#n2"><sup>②</sup></a> 。其余文字照旧。</p>
+<p id="brackets">前一句 <sup>【7】</sup>，后一句。</p>
+<p id="plain">这一段引用（见 ① 节）保持原样。</p>
+<p id="link">这一段引用 <a href="appendix.xhtml">see</a> 保持原样。</p>
+</body></html>"##,
+        ))
+        .await
+        .expect("HTML should parse");
+    let map = document
+        .normalized_block_map()
+        .expect("block map should validate")
+        .expect("HTML should persist a block map");
+    let owner = document
+        .find_section(&map.blocks[0].owner_section_id)
+        .expect("block owner should exist");
+    let block_text = |index: usize| {
+        owner
+            .normalized_text_slice(map.blocks[index].normalized_range)
+            .expect("block range must resolve")
+            .to_string()
+    };
+
+    assert_eq!(map.blocks.len(), 4);
+    // The marker inside its own element annotates the word before it: both spaces go.
+    assert_eq!(block_text(0), "（见附注）②。其余文字照旧。");
+    assert_eq!(block_text(1), "前一句【7】，后一句。");
+    // A bracket the author typed as text keeps the spacing of a real aside.
+    assert_eq!(block_text(2), "这一段引用（见 ① 节）保持原样。");
+    // A link to another page is content, not a note reference, even when it is short.
+    assert_eq!(block_text(3), "这一段引用 see 保持原样。");
+
+    let units = document.paragraph_text_units().units;
+    assert_eq!(
+        units
+            .iter()
+            .map(|unit| unit.text.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "（见附注）②。其余文字照旧。",
+            "前一句【7】，后一句。",
+            "这一段引用（见 ① 节）保持原样。",
+            "这一段引用 see 保持原样。",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn block_map_presence_is_part_of_normalized_hash_and_text_unit_identity() {
     let document = HtmlParser
         .parse(html_resource(
@@ -326,6 +378,80 @@ async fn normalized_block_validator_rejects_overlap_and_bad_source_order() {
     assert!(document.validate_normalized_block_map(&overlap).is_err());
 }
 
+#[tokio::test]
+async fn epub_center_caption_is_an_ordinary_block() {
+    let document = EpubParser::new(ArchiveLimits::default())
+        .parse(epub_resource(build_epub_caption_fixture()))
+        .await
+        .expect("EPUB should parse");
+    let map = document
+        .normalized_block_map()
+        .expect("EPUB block map should validate")
+        .expect("EPUB block map should exist");
+
+    let texts = map
+        .blocks
+        .iter()
+        .map(|block| {
+            let owner = document
+                .find_section(&block.owner_section_id)
+                .expect("block owner should exist");
+            (
+                block.kind,
+                owner
+                    .normalized_text_slice(block.normalized_range)
+                    .expect("range should resolve")
+                    .to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        texts,
+        vec![
+            (NormalizedBlockKind::Paragraph, "Lead-in text.".into()),
+            (NormalizedBlockKind::Paragraph, "图 9 示例流程".into()),
+            (NormalizedBlockKind::Paragraph, "图 10 另一示例".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn epub_caption_container_with_a_block_child_is_not_a_block() {
+    let document = EpubParser::new(ArchiveLimits::default())
+        .parse(epub_resource(build_epub_nested_caption_fixture()))
+        .await
+        .expect("EPUB should parse");
+    let map = document
+        .normalized_block_map()
+        .expect("EPUB block map should validate")
+        .expect("EPUB block map should exist");
+
+    let texts = map
+        .blocks
+        .iter()
+        .map(|block| {
+            let owner = document
+                .find_section(&block.owner_section_id)
+                .expect("block owner should exist");
+            (
+                block.kind,
+                owner
+                    .normalized_text_slice(block.normalized_range)
+                    .expect("range should resolve")
+                    .to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    // The centered paragraph keeps its own block: the container is not merged into one run-on
+    // range. The image's alt text and an image-only container emit nothing.
+    assert_eq!(
+        texts,
+        vec![(NormalizedBlockKind::Paragraph, "Centered paragraph.".into())]
+    );
+}
+
 fn html_resource(source: &str) -> RetrievedResource {
     RetrievedResource {
         source: DocumentSource("memory:block.html".into()),
@@ -348,6 +474,68 @@ fn epub_resource(bytes: Vec<u8>) -> RetrievedResource {
         last_modified: None,
         metadata: Default::default(),
     }
+}
+
+fn build_epub_caption_fixture() -> Vec<u8> {
+    build_epub_fixture_with_chapter(
+        "Caption Book",
+        "Caption Chapter",
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<h1 id="chapter">Caption Chapter</h1>
+<p>Lead-in text.</p>
+<p><img src="figure1.png" alt="figure1"/></p>
+<center>图 9 示例流程</center>
+<figure><img src="figure2.png" alt="figure2"/><figcaption>图 10 另一示例</figcaption></figure>
+</body></html>"#,
+    )
+}
+
+fn build_epub_nested_caption_fixture() -> Vec<u8> {
+    build_epub_fixture_with_chapter(
+        "Nested Caption Book",
+        "Nested Caption Chapter",
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<h1 id="chapter">Nested Caption Chapter</h1>
+<center><p>Centered paragraph.</p></center>
+<center><img src="figure3.png" alt="alt text must never become a unit"/></center>
+</body></html>"#,
+    )
+}
+
+fn build_epub_fixture_with_chapter(title: &str, chapter: &str, chapter_body: &str) -> Vec<u8> {
+    build_zip(&[
+        ("mimetype", "application/epub+zip"),
+        (
+            "META-INF/container.xml",
+            r#"<?xml version="1.0"?>
+<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>
+<rootfile full-path="OPS/package.opf" media-type="application/oebps-package+xml"/>
+</rootfiles></container>"#,
+        ),
+        (
+            "OPS/package.opf",
+            &format!(
+                r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{title}</dc:title></metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="chapter"/></spine>
+</package>"#
+            ),
+        ),
+        (
+            "OPS/nav.xhtml",
+            &format!(
+                r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+<nav epub:type="toc"><ol><li><a href="chapter.xhtml#chapter">{chapter}</a></li></ol></nav>
+</body></html>"#
+            ),
+        ),
+        ("OPS/chapter.xhtml", chapter_body),
+    ])
 }
 
 fn build_epub_fixture() -> Vec<u8> {

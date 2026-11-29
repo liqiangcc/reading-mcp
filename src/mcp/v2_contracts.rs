@@ -266,12 +266,17 @@ impl From<OutlineReadingResult> for OutlineView {
 }
 
 /// The compact `search` answer: the hit count, the sections the hits live in, and the hits.
+///
+/// A hit is `[handle, snippet, kind]`. `handle` names the unit the match was found in and `kind`
+/// says which it is: `sentence`, `paragraph` (a list item, blockquote, code block or a paragraph
+/// that is streamed whole) or `section` (a match in the section title). `read`, `cite` and
+/// `outline` accept all three handles.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct SearchView {
     pub total: usize,
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub sections: Map<String, Value>,
-    pub hits: Vec<(String, String)>,
+    pub hits: Vec<Value>,
 }
 
 impl From<SearchReadingResult> for SearchView {
@@ -286,7 +291,13 @@ impl From<SearchReadingResult> for SearchView {
             hits: result
                 .hits
                 .into_iter()
-                .map(|hit| (hit.handle, hit.snippet))
+                .map(|hit| {
+                    Value::Array(vec![
+                        Value::String(hit.handle),
+                        Value::String(hit.snippet),
+                        Value::String(hit.kind.as_str().to_owned()),
+                    ])
+                })
                 .collect(),
         }
     }
@@ -718,6 +729,7 @@ mod tests {
         ReadReadingItem, ReadReadingResult, ReadReadingSection,
     };
     use crate::application::reading_error::ReadingError;
+    use crate::application::search_document::SearchCandidateKind;
     use crate::application::search_reading::{SearchReadingHit, SearchReadingResult};
 
     fn compact<T: serde::Serialize>(value: &T) -> String {
@@ -1282,11 +1294,12 @@ mod tests {
             hits: vec![SearchReadingHit {
                 handle: "d3~9f2c.s1.p2.3".into(),
                 snippet: "寶玉".into(),
+                kind: SearchCandidateKind::Sentence,
             }],
         });
         assert_eq!(
             compact(&view),
-            r#"{"total":1,"hits":[["d3~9f2c.s1.p2.3","寶玉"]]}"#
+            r#"{"total":1,"hits":[["d3~9f2c.s1.p2.3","寶玉","sentence"]]}"#
         );
     }
 

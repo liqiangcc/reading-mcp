@@ -243,6 +243,58 @@ async fn epub_blocks_are_remapped_to_reconciled_section_identity_and_native_loca
 }
 
 #[tokio::test]
+async fn epub_note_marker_spaces_are_removed() {
+    let document = HtmlParser
+        .parse(html_resource(
+            r##"<html><body>
+<h1>Chapter</h1>
+<p id="glued">（见附注）<a href="#n2"><sup>②</sup></a> 。其余文字照旧。</p>
+<p id="brackets">前一句 <sup>【7】</sup>，后一句。</p>
+<p id="plain">这一段引用（见 ① 节）保持原样。</p>
+<p id="link">这一段引用 <a href="appendix.xhtml">see</a> 保持原样。</p>
+</body></html>"##,
+        ))
+        .await
+        .expect("HTML should parse");
+    let map = document
+        .normalized_block_map()
+        .expect("block map should validate")
+        .expect("HTML should persist a block map");
+    let owner = document
+        .find_section(&map.blocks[0].owner_section_id)
+        .expect("block owner should exist");
+    let block_text = |index: usize| {
+        owner
+            .normalized_text_slice(map.blocks[index].normalized_range)
+            .expect("block range must resolve")
+            .to_string()
+    };
+
+    assert_eq!(map.blocks.len(), 4);
+    // The marker inside its own element annotates the word before it: both spaces go.
+    assert_eq!(block_text(0), "（见附注）②。其余文字照旧。");
+    assert_eq!(block_text(1), "前一句【7】，后一句。");
+    // A bracket the author typed as text keeps the spacing of a real aside.
+    assert_eq!(block_text(2), "这一段引用（见 ① 节）保持原样。");
+    // A link to another page is content, not a note reference, even when it is short.
+    assert_eq!(block_text(3), "这一段引用 see 保持原样。");
+
+    let units = document.paragraph_text_units().units;
+    assert_eq!(
+        units
+            .iter()
+            .map(|unit| unit.text.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "（见附注）②。其余文字照旧。",
+            "前一句【7】，后一句。",
+            "这一段引用（见 ① 节）保持原样。",
+            "这一段引用 see 保持原样。",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn block_map_presence_is_part_of_normalized_hash_and_text_unit_identity() {
     let document = HtmlParser
         .parse(html_resource(

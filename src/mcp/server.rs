@@ -262,7 +262,7 @@ impl ReadingMcpServer {
     }
 
     #[tool(
-        description = "Search one opened book: ranked [sentence handle, snippet] hits with their sections. Pass a hit's handle to read."
+        description = "Search the opened book: ranked [handle, snippet, kind] hits with sections. kind is sentence, paragraph or section; all read."
     )]
     async fn search(
         &self,

@@ -254,7 +254,9 @@ fn capture_html_metadata(
 fn collect_content(
     root: ElementRef<'_>,
 ) -> Result<(Vec<HeadingEvent>, Vec<NativeBodyBlock>), ApplicationError> {
-    let block_selector = selector("h1, h2, h3, h4, h5, h6, p, pre, blockquote, li, table")?;
+    let block_selector = selector(
+        "h1, h2, h3, h4, h5, h6, p, pre, blockquote, li, table, center, figcaption, caption",
+    )?;
     let mut events: Vec<HeadingEvent> = Vec::new();
     let mut preamble = Vec::new();
     let mut body_ordinal = 0usize;
@@ -276,7 +278,9 @@ fn collect_content(
             continue;
         }
 
-        let Some(kind) = normalized_block_kind(tag) else {
+        let Some(kind) =
+            normalized_block_kind(tag).or_else(|| caption_container_kind(tag, element))
+        else {
             continue;
         };
         if has_native_body_block_ancestor(element) {
@@ -435,6 +439,32 @@ fn text_starts_with_ordinal(text: &str, label: &str) -> bool {
         Some('\u{3001}' | ')' | '\u{ff09}' | ':' | '\u{ff1a}') => true,
         Some(next) => next.is_whitespace(),
     }
+}
+
+/// A caption is a block wherever the book puts it.
+///
+/// `center`, `figcaption` and `caption` carry figure/table captions in real books, but none of
+/// them was in the block selector, so the whole caption text was dropped from the document. It
+/// becomes an ordinary `Paragraph` block - no new kind, so no persisted-schema change - and the
+/// reader gets the caption as a normal unit after the image it belongs to.
+///
+/// A container that holds a block child is not a block itself: `<center><p>..</p></center>` keeps
+/// the inner paragraph as the block, so the caption is never merged into one run-on range and an
+/// existing kind is never re-labelled. A `<caption>` inside `<table>` stays suppressed the same
+/// way, because the table owns its cell text.
+fn caption_container_kind(tag: &str, element: ElementRef<'_>) -> Option<NormalizedBlockKind> {
+    let is_caption_container = matches!(tag, "center" | "figcaption" | "caption");
+    (is_caption_container && !has_native_body_block_descendant(element))
+        .then_some(NormalizedBlockKind::Paragraph)
+}
+
+fn has_native_body_block_descendant(element: ElementRef<'_>) -> bool {
+    let element_id = element.id();
+    element
+        .descendants()
+        .filter(|node| node.id() != element_id)
+        .filter_map(ElementRef::wrap)
+        .any(|descendant| normalized_block_kind(descendant.value().name()).is_some())
 }
 
 fn has_native_body_block_ancestor(element: ElementRef<'_>) -> bool {

@@ -26,24 +26,31 @@ async fn nested_native_blocks_are_projected_once_without_duplicate_source_text()
         .normalized_block_map()
         .expect("block map should validate")
         .expect("block map should exist");
-    assert_eq!(map.blocks.len(), 2);
+    assert_eq!(map.blocks.len(), 3);
     assert_eq!(map.blocks[0].kind, NormalizedBlockKind::BlockQuote);
-    assert_eq!(map.blocks[1].kind, NormalizedBlockKind::Paragraph);
+    assert_eq!(map.blocks[1].kind, NormalizedBlockKind::BlockQuote);
+    assert_eq!(map.blocks[2].kind, NormalizedBlockKind::Paragraph);
 
     let owner = document
         .find_section(&map.blocks[0].owner_section_id)
         .expect("owner Section should exist");
-    assert_eq!(owner.content, "Quoted text.Second paragraph.\n\nAfter.");
+    assert_eq!(owner.content, "Quoted text.\n\nSecond paragraph.\n\nAfter.");
     assert_eq!(owner.content.matches("Quoted text.").count(), 1);
     assert_eq!(
         owner
             .normalized_text_slice(map.blocks[0].normalized_range)
             .expect("blockquote range should resolve"),
-        "Quoted text.Second paragraph."
+        "Quoted text."
     );
     assert_eq!(
         owner
             .normalized_text_slice(map.blocks[1].normalized_range)
+            .expect("second blockquote paragraph range should resolve"),
+        "Second paragraph."
+    );
+    assert_eq!(
+        owner
+            .normalized_text_slice(map.blocks[2].normalized_range)
             .expect("paragraph range should resolve"),
         "After."
     );

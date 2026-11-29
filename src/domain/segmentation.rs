@@ -403,13 +403,25 @@ impl Document {
         // needed for it.
         let guard = FallbackGuardProfile::for_media_type(&self.media_type);
         let pdf_sentence_rules = guard == FallbackGuardProfile::PdfProse;
+        // PDF-7e (#232): the name exemption is a property of the document, not of the
+        // paragraph. A camel-case name the paper is about appears once per paragraph and
+        // many times per document (`arXiv`, `ParSQuAD`, `TensorFlow`), and the guard cannot
+        // tell its junction from glue by its own characters. One pass over the document's
+        // text here builds the set every section and every sentence shares, so the guard
+        // never recomputes it per paragraph. PDF-only, like PDF-6d/6e/6f/7c.
+        let document_names = pdf_sentence_rules.then(|| document_name_tokens(self));
 
+        let profile = SegmentationProfile {
+            guard,
+            pdf_sentence_rules,
+            document_names: document_names.as_ref(),
+        };
         for section in &self.root_sections {
             collect_section_segmentation(
                 block_map,
                 section,
-                guard,
-                pdf_sentence_rules,
+                profile,
+                false,
                 &mut sections,
                 &mut paragraph_source_order,
                 &mut sentence_source_order,
@@ -438,15 +450,36 @@ pub struct ParagraphCandidate {
     pub source: ParagraphBoundarySource,
 }
 
+/// What every section of one segmentation shares: the guard profile its media type selects,
+/// whether the PDF-6g sentence rules apply, and the document's repeated-name set (PDF-7e).
+#[derive(Clone, Copy)]
+struct SegmentationProfile<'a> {
+    guard: FallbackGuardProfile,
+    pdf_sentence_rules: bool,
+    document_names: Option<&'a HashSet<String>>,
+}
+
 fn collect_section_segmentation(
     block_map: Option<&NormalizedBlockMap>,
     section: &Section,
-    guard: FallbackGuardProfile,
-    pdf_sentence_rules: bool,
+    profile: SegmentationProfile<'_>,
+    in_references_section: bool,
     out: &mut Vec<SectionSegmentation>,
     paragraph_source_order: &mut usize,
     sentence_source_order: &mut usize,
 ) -> Result<(), SegmentationError> {
+    let SegmentationProfile {
+        guard,
+        pdf_sentence_rules,
+        document_names,
+    } = profile;
+    // PDF-7d (#232): a references block is not a masthead. The block is found the way a reader
+    // finds it: the section title names it, or one of its paragraphs carries the heading, or the
+    // paragraph is a numbered citation list. The flag is inherited by child sections, because a
+    // `References` section's subsections are still citations. Every other format keeps today's
+    // guard, so the flag never leaves a PDF.
+    let references_section = guard == FallbackGuardProfile::PdfProse
+        && (in_references_section || is_references_section_title(&section.title));
     let index = section.normalized_text_index();
     // The section's own blocks, in map order, are also the lookup table for every paragraph's
     // content class: a paragraph can only be a block of its own section.
@@ -556,8 +589,11 @@ fn collect_section_segmentation(
                 // paragraph they flag never reaches the per-sentence pass. Otherwise the
                 // paragraph stays refused only when one of its own sentences carries the
                 // missing-space count.
+                let references_block = references_section
+                    || (guard == FallbackGuardProfile::PdfProse
+                        && paragraph_is_references_block(text, guard));
                 if contains_doubled_character_token(text)
-                    || has_bibliographic_metadata_run(text, guard)
+                    || (has_bibliographic_metadata_run(text, guard) && !references_block)
                 {
                     eligibility = SentenceEligibility::CoarseParagraphOnly;
                 } else {
@@ -566,11 +602,20 @@ fn collect_section_segmentation(
                     if paragraph_events < MIN_MISSING_SPACE_GLUE_EVENTS {
                         // Eligible, as a paragraph that never fired.
                     } else {
-                        // R1's name set is a property of the paragraph, so the same set
-                        // judges every sentence; recomputing it per sentence would let a
-                        // name that repeats across sentences look unrepeated.
-                        let repeated = repeated_name_tokens(&chars);
-                        let repeated = (!repeated.is_empty()).then_some(&repeated);
+                        // PDF-7e: the name set is the document's, built once in
+                        // `build_segmentation`, so the same set judges every paragraph and
+                        // every sentence - a name that repeats across paragraphs, or across
+                        // the sentences of one paragraph, is never glue. Only when no
+                        // document set is available (never for a PDF) does the paragraph
+                        // supply its own, as PDF-6e/7c did.
+                        let paragraph_names;
+                        let repeated = match document_names {
+                            Some(names) => Some(names),
+                            None => {
+                                paragraph_names = repeated_name_tokens(&chars);
+                                (!paragraph_names.is_empty()).then_some(&paragraph_names)
+                            }
+                        };
                         let paragraph_fires = count_glue_events(&chars, true, repeated)
                             >= MIN_MISSING_SPACE_GLUE_EVENTS;
                         if !paragraph_fires {
@@ -680,8 +725,8 @@ fn collect_section_segmentation(
         collect_section_segmentation(
             block_map,
             child,
-            guard,
-            pdf_sentence_rules,
+            profile,
+            references_section,
             out,
             paragraph_source_order,
             sentence_source_order,
@@ -896,19 +941,39 @@ fn sentence_boundary_end(
     pdf: bool,
     parity: &QuoteParity,
 ) -> Option<usize> {
-    match chars[index] {
-        '。' | '！' | '？' => Some(extend_terminal_cluster(chars, index, parity)),
+    let end = match chars[index] {
+        '。' | '！' | '？' => extend_terminal_cluster(chars, index, parity),
         '．' | '｡' if cjk_full_stop_is_terminal(chars, index) => {
-            Some(extend_terminal_cluster(chars, index, parity))
+            extend_terminal_cluster(chars, index, parity)
         }
         '!' | '?' if ascii_terminal_is_terminal(chars, index, parity) => {
-            Some(extend_terminal_cluster(chars, index, parity))
+            extend_terminal_cluster(chars, index, parity)
         }
         '.' if ascii_period_is_terminal(chars, index, pdf, parity) => {
-            Some(extend_terminal_cluster(chars, index, parity))
+            extend_terminal_cluster(chars, index, parity)
         }
-        _ => None,
+        _ => return None,
+    };
+
+    // ux1 PR 6 (a): a terminal mark that the sentence continues past with a comma is not a
+    // sentence end. A quoted title keeps its own `？`/`！`/`.`, and the comma after the closing
+    // quote still belongs to the sentence that quotes it (`…“C++ 的坑真的多吗？”，有个基本认识。`).
+    // `、` is the list separator after a quoted title (`《…？》、《…？》`), and `；`/`：` open the
+    // next clause of the same sentence. Rejecting the boundary leaves the scan running, so the
+    // sentence ends at its real terminal mark further on.
+    if comma_continues_sentence(chars, end) {
+        return None;
     }
+
+    Some(end)
+}
+
+/// The comma-like marks a sentence continues through: the CJK `，`/`、`/`；`/`：` and their ASCII
+/// forms. Whitespace between the terminal cluster and the comma is allowed - a hard-wrapped line
+/// can start with the comma.
+fn comma_continues_sentence(chars: &[char], end: usize) -> bool {
+    next_non_whitespace(chars, end)
+        .is_some_and(|ch| matches!(ch, '，' | '、' | '；' | '：' | ',' | ';'))
 }
 
 /// `．` (U+FF0E) and `｡` (U+FF61) are the fullwidth and halfwidth forms of `。`: editions of
@@ -938,6 +1003,13 @@ fn ascii_terminal_is_terminal(chars: &[char], index: usize, parity: &QuoteParity
 
 fn ascii_period_is_terminal(chars: &[char], index: usize, pdf: bool, parity: &QuoteParity) -> bool {
     if chars.get(index + 1) == Some(&'.') {
+        return false;
+    }
+
+    // ux1 PR 6 (c): a Latin `.` that continues into another `.` is a path component, not a
+    // sentence end - `..`, and the `. .` an extraction spaces out (`所有的.和. .解析为相应目录`).
+    // The paragraph's own end is not reached, so the sentence still ends at a real terminal.
+    if next_non_whitespace(chars, index + 1) == Some('.') {
         return false;
     }
 
@@ -1402,12 +1474,18 @@ fn closer_continues_cluster(chars: &[char], index: usize, parity: &QuoteParity) 
 
 fn extend_terminal_cluster(chars: &[char], index: usize, parity: &QuoteParity) -> usize {
     let mut end = index + 1;
-    while end < chars.len() && is_terminal_mark(chars[end]) {
-        end += 1;
-    }
     loop {
+        let mut extended = false;
+        // ux1 PR 6 (b): the run of terminal marks after the closers belongs to the sentence that
+        // just ended, so a full stop stranded behind a closing quote is never its own unit
+        // (`请参阅“事务处理还是分析？”` | `。` is one sentence, not two).
+        while end < chars.len() && is_terminal_mark(chars[end]) {
+            end += 1;
+            extended = true;
+        }
         while end < chars.len() && closer_continues_cluster(chars, end, parity) {
             end += 1;
+            extended = true;
         }
         // A hard-wrapped line can put the closer behind the newline (`。《四書》\n”` is how
         // the owner books carry `。”`): whitespace inside a paragraph never opens a new
@@ -1418,7 +1496,9 @@ fn extend_terminal_cluster(chars: &[char], index: usize, parity: &QuoteParity) -
         }
         if probe > end && probe < chars.len() && closer_continues_cluster(chars, probe, parity) {
             end = probe + 1;
-        } else {
+            extended = true;
+        }
+        if !extended {
             break;
         }
     }
@@ -1533,6 +1613,32 @@ const MIN_MISSING_SPACE_GLUE_EVENTS: usize = 3;
 const MIN_DOUBLED_RUN_CHARS: usize = 6;
 const MIN_BIBLIOGRAPHIC_MARKERS: usize = 4;
 const BIBLIOGRAPHIC_WINDOW_WORDS: usize = 10;
+
+/// PDF-7d (#232): a masthead verdict is density plus one strong marker, or a short paragraph.
+/// A running head with dates reaches four markers without naming a volume, a DOI or a right, and
+/// a paragraph short enough to be a two-line header is cheap to keep coarse; a real masthead has
+/// `Vol.146`, `No.3642` or `pp.347-353` in the same window.
+const SHORT_MASTHEAD_PARAGRAPH_CHARS: usize = 400;
+
+/// PDF-7d (#232): a numbered citation list (`[1] Author, ... doi:...`) carries a DOI or a volume
+/// in every entry, so the paragraph-level bibliographic density fires on it. Two strong markers
+/// is what separates such a list from body prose that happens to start with a bracket number.
+const MIN_REFERENCES_CITATION_STRONG_MARKERS: usize = 2;
+
+/// The names a references section title or a references heading line can carry. `参考文献` is the
+/// Chinese title; the letterspaced LaTeX form (`R EFERENCES`) is matched after whitespace is
+/// dropped.
+const REFERENCES_NAMES: [&str; 5] = [
+    "references",
+    "bibliography",
+    "literature cited",
+    "works cited",
+    "参考文献",
+];
+
+/// A heading line is short; anything longer is a sentence that mentions a reference, not the
+/// heading of a block. The longest letterspaced form here is under 40 characters.
+const REFERENCES_HEADING_MAX_CHARS: usize = 64;
 
 /// PDF-7a (#232): the words that open a table, figure, panel, chart, algorithm or listing block.
 /// The leading alphabetic run of the block's first line must be one of these, so `Tabletop` and
@@ -1736,7 +1842,8 @@ fn missing_space_glue_events(text: &str, guard: FallbackGuardProfile) -> usize {
 }
 
 /// One pass over every junction. `repeated` is the PDF-only name exemption: `None` counts every
-/// junction, as every non-PDF format does.
+/// junction, as every non-PDF format does. A segmentation passes the document's set (PDF-7e);
+/// judging one paragraph on its own passes that paragraph's set (PDF-6e/7c).
 fn count_glue_events(chars: &[char], pdf: bool, repeated: Option<&HashSet<String>>) -> usize {
     let mut events = 0usize;
     for index in 1..chars.len() {
@@ -1788,27 +1895,67 @@ fn count_glue_events(chars: &[char], pdf: bool, repeated: Option<&HashSet<String
 /// the guard is handed - in one pass, so the exemption stays O(paragraph).
 fn repeated_name_tokens(chars: &[char]) -> HashSet<String> {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut cursor = 0usize;
-    while cursor < chars.len() {
-        if !chars[cursor].is_alphanumeric() {
-            cursor += 1;
-            continue;
+    count_name_tokens(chars.iter().copied(), &mut counts);
+    repeated_from_counts(counts)
+}
+
+/// PDF-7e (#232): the same set over the whole document's text, built once in
+/// `build_segmentation` before the per-section loop. A name the paper is about appears once per
+/// paragraph and many times per document (`arXiv`, `ParSQuAD`, `DeepLabV3`, `MapReduce`,
+/// `PhysRevLett`), which is exactly the shape the paragraph-local set of PDF-6e/7c misses. The
+/// sections' own content is the text the paragraphs are cut from; section titles are not part of
+/// it.
+///
+/// The shape filter is per token, so it is applied while counting: a document is far too large to
+/// hold every token of it in a map, and no token that fails the name shape can ever be exempt.
+fn document_name_tokens(document: &Document) -> HashSet<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    fn visit(section: &Section, counts: &mut HashMap<String, usize>) {
+        count_name_tokens(section.content.chars(), counts);
+        for child in &section.children {
+            visit(child, counts);
         }
-        let start = cursor;
-        while cursor < chars.len() && chars[cursor].is_alphanumeric() {
-            cursor += 1;
-        }
-        *counts
-            .entry(chars[start..cursor].iter().copied().collect::<String>())
-            .or_default() += 1;
     }
+    for section in &document.root_sections {
+        visit(section, &mut counts);
+    }
+    repeated_from_counts(counts)
+}
+
+/// Counts the name-shaped tokens of one run of text, in one pass. Tokens are maximal runs of
+/// alphanumeric characters; a token that is not name-shaped is dropped rather than counted, since
+/// [`is_name_shaped_token`] does not depend on the count.
+fn count_name_tokens(chars: impl Iterator<Item = char>, counts: &mut HashMap<String, usize>) {
+    let mut token = String::new();
+    for ch in chars {
+        if ch.is_alphanumeric() {
+            token.push(ch);
+        } else if !token.is_empty() {
+            let done = std::mem::take(&mut token);
+            if is_name_shaped_token(&done) {
+                *counts.entry(done).or_default() += 1;
+            }
+        }
+    }
+    if is_name_shaped_token(&token) {
+        *counts.entry(token).or_default() += 1;
+    }
+}
+
+fn repeated_from_counts(counts: HashMap<String, usize>) -> HashSet<String> {
     counts
         .into_iter()
-        .filter(|(token, count)| {
-            *count >= 2 && (has_capital_run(token) || is_capitalized_name_token(token))
-        })
+        .filter(|(_, count)| *count >= 2)
         .map(|(token, _)| token)
         .collect()
+}
+
+/// The name shape both repeated-token sets require: a run of two or more ASCII capitals
+/// (`ChatGPT`, `LLaMA`), or a capital followed by one interior capital (`TensorFlow`, `PyTorch`).
+/// A merged run of ordinary words (`thecaseofRedPajama`) carries neither and keeps counting, and
+/// so does a math token (`𝑥𝑖`, `Φ`), whose capitals are not ASCII letters.
+fn is_name_shaped_token(token: &str) -> bool {
+    has_capital_run(token) || is_capitalized_name_token(token)
 }
 
 /// PDF-7c (#232): a repeated token that starts with a capital and carries one interior
@@ -1957,27 +2104,60 @@ fn token_is_pairwise_doubled(token: &[char]) -> bool {
 /// digits), dates, links, and rights markers also appear inside legitimate prose, so
 /// the signal is *density*: a masthead packs several markers into a handful of words
 /// while citation-dense prose spreads them across sentences.
+///
+/// PDF-7d (#232): density alone is not a masthead. A running head plus a date or a volume in
+/// the next sentence reaches four markers in ten words and is ordinary body prose. The best
+/// window must also carry one *strong* marker - a volume/number/pages word with its number, a
+/// DOI or URL, or a rights marker - unless the paragraph is short enough (a two-line header)
+/// that keeping it coarse costs almost nothing. Every other format keeps #139's density rule.
 fn has_bibliographic_metadata_run(text: &str, guard: FallbackGuardProfile) -> bool {
     let markers = bibliographic_marker_counts(text, guard);
     if markers.len() < MIN_BIBLIOGRAPHIC_MARKERS {
         return false;
     }
     let window = BIBLIOGRAPHIC_WINDOW_WORDS.min(markers.len());
-    let mut best = 0usize;
-    let mut current: usize = markers[..window].iter().sum();
-    best = best.max(current);
-    for index in window..markers.len() {
-        current += markers[index];
-        current -= markers[index - window];
-        best = best.max(current);
+    let mut current = 0usize;
+    let mut current_strong = 0usize;
+    for marker in &markers[..window] {
+        current += marker.count;
+        current_strong += usize::from(marker.strong);
     }
-    best >= MIN_BIBLIOGRAPHIC_MARKERS
+    let mut best = current;
+    let mut best_strong = current_strong > 0;
+    for index in window..markers.len() {
+        current += markers[index].count;
+        current -= markers[index - window].count;
+        current_strong += usize::from(markers[index].strong);
+        current_strong -= usize::from(markers[index - window].strong);
+        if current > best || (current == best && current_strong > 0) {
+            best = current;
+            best_strong = current_strong > 0;
+        }
+    }
+    if best < MIN_BIBLIOGRAPHIC_MARKERS {
+        return false;
+    }
+    guard != FallbackGuardProfile::PdfProse
+        || best_strong
+        || text.chars().count() < SHORT_MASTHEAD_PARAGRAPH_CHARS
+}
+
+/// One word's bibliographic evidence: how many markers it carries, and whether one of them is
+/// strong (`Vol.146`, `No.3642`, `pp.347`, a DOI or URL, a rights marker). A date is a marker but
+/// not a strong one: a running head carries dates without being a masthead.
+#[derive(Clone, Copy, Debug, Default)]
+struct BibliographicMarker {
+    count: usize,
+    strong: bool,
 }
 
 /// Per-word bibliographic marker counts used for the density check. `guard` decides only the
 /// PDF date rule (`PdfProse`): every other format counts a year beside a month as its own marker,
 /// exactly as #139 wrote it.
-fn bibliographic_marker_counts(text: &str, guard: FallbackGuardProfile) -> Vec<usize> {
+fn bibliographic_marker_counts(
+    text: &str,
+    guard: FallbackGuardProfile,
+) -> Vec<BibliographicMarker> {
     let words = text
         .split(|ch: char| !ch.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -1988,16 +2168,19 @@ fn bibliographic_marker_counts(text: &str, guard: FallbackGuardProfile) -> Vec<u
         let next_is_number = words
             .get(index + 1)
             .is_some_and(|next| next.chars().next().is_some_and(|ch| ch.is_ascii_digit()));
-        let mut count = 0usize;
+        let mut marker = BibliographicMarker::default();
         if matches!(
             lower.as_str(),
             "vol" | "volume" | "no" | "number" | "issue" | "series" | "pp" | "p" | "pages"
         ) && next_is_number
         {
-            count += 1;
+            marker.count += 1;
+            // `series` names a series, not a volume, number or page: a masthead's strong marker
+            // is a volume/number/pages word followed by its number.
+            marker.strong = lower != "series";
         }
         if is_month_word(&lower) && nearby_number(&words, index) {
-            count += 1;
+            marker.count += 1;
         }
         if word.len() == 4
             && word.bytes().all(|byte| byte.is_ascii_digit())
@@ -2005,21 +2188,215 @@ fn bibliographic_marker_counts(text: &str, guard: FallbackGuardProfile) -> Vec<u
             && (1800..=2099).contains(&year)
             && !(guard == FallbackGuardProfile::PdfProse && near_month_word(&words, index))
         {
-            count += 1;
+            marker.count += 1;
         }
         if lower.contains("http")
             || lower.contains("www.")
             || lower.contains("url")
             || lower == "doi"
         {
-            count += 1;
+            marker.count += 1;
+            marker.strong = true;
         }
         if matches!(lower.as_str(), "copyright" | "isbn" | "issn") {
-            count += 1;
+            marker.count += 1;
+            marker.strong = true;
         }
-        counts.push(count);
+        counts.push(marker);
     }
     counts
+}
+
+/// PDF-7d (#232): is this paragraph part of a references block, even when the section title does
+/// not say so? A line that is a references heading (`References`, `R EFERENCES`) or a numbered
+/// citation list with two strong markers is a bibliography, not a masthead.
+fn paragraph_is_references_block(text: &str, guard: FallbackGuardProfile) -> bool {
+    text.lines().any(is_references_heading_line)
+        || (opens_with_numbered_citation(text)
+            && strong_marker_count(text, guard) >= MIN_REFERENCES_CITATION_STRONG_MARKERS)
+}
+
+/// A section title names a references block when it carries one of the reference names:
+/// `References`, `7 References`, `REFERENCES AND NOTES`, `Bibliography`, `Works Cited`.
+fn is_references_section_title(title: &str) -> bool {
+    let normalized = normalize_heading(title);
+    if normalized.is_empty() {
+        return false;
+    }
+    let unspaced = without_whitespace(&normalized);
+    REFERENCES_NAMES.iter().any(|name| {
+        contains_references_name(&normalized, name) || unspaced.contains(&without_whitespace(name))
+    })
+}
+
+/// A line of a paragraph is a references heading when it *is* the heading, possibly followed by
+/// the first citation (`REFERENCES [1] M. Armbrust ...`) or by a colon. LaTeX letterspaces the
+/// word (`R EFERENCES`), so the comparison is repeated with the whitespace dropped.
+fn is_references_heading_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > REFERENCES_HEADING_MAX_CHARS
+        || !references_heading_could_match(trimmed)
+    {
+        return false;
+    }
+    let normalized = normalize_heading(trimmed);
+    if normalized.is_empty() {
+        return false;
+    }
+    if REFERENCES_NAMES
+        .iter()
+        .any(|name| starts_with_references_name(&normalized, name))
+    {
+        return true;
+    }
+    // `R EFERENCES`, `R E F E R E N C E S`: dropping the whitespace restores the word, and the
+    // character after it must not continue it (`Referencesarelisted` is a sentence).
+    let unspaced = without_whitespace(&normalized);
+    REFERENCES_NAMES.iter().any(|name| {
+        let name = without_whitespace(name);
+        unspaced.strip_prefix(&name).is_some_and(|rest| {
+            !rest
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_lowercase())
+        })
+    })
+}
+
+/// Cheap rejection before `normalize_heading` allocates: the first word that is not a section
+/// number has to start with one of the names' first letters. A paragraph's lines are scanned for
+/// every PDF prose paragraph, so the common line pays one pass and no allocation.
+fn references_heading_could_match(line: &str) -> bool {
+    for token in line.split_whitespace().take(3) {
+        if token_is_section_number(token) {
+            continue;
+        }
+        let Some(first) = token.chars().find(|ch| ch.is_alphabetic()) else {
+            continue;
+        };
+        return matches!(first.to_ascii_lowercase(), 'r' | 'b' | 'w' | 'l' | '参');
+    }
+    false
+}
+
+fn token_is_section_number(token: &str) -> bool {
+    let token = token.trim_matches(['.', ')', ':', '-']);
+    if token.is_empty() {
+        return false;
+    }
+    if token.chars().all(|ch| ch.is_ascii_digit()) {
+        return true;
+    }
+    token.len() <= 7
+        && token.chars().all(|ch| {
+            matches!(
+                ch.to_ascii_lowercase(),
+                'i' | 'v' | 'x' | 'l' | 'c' | 'd' | 'm'
+            )
+        })
+}
+
+/// A citation list opens with `[n]`: `[1] A. Author, ...`.
+fn opens_with_numbered_citation(text: &str) -> bool {
+    let mut chars = text.trim_start().chars();
+    if chars.next() != Some('[') {
+        return false;
+    }
+    let mut saw_digit = false;
+    for ch in chars {
+        if ch.is_ascii_digit() {
+            saw_digit = true;
+            continue;
+        }
+        return saw_digit && ch == ']';
+    }
+    false
+}
+
+fn strong_marker_count(text: &str, guard: FallbackGuardProfile) -> usize {
+    bibliographic_marker_counts(text, guard)
+        .iter()
+        .filter(|marker| marker.strong)
+        .count()
+}
+
+/// Lowercase, collapse whitespace, trim punctuation, and drop a leading section number or Roman
+/// numeral (`7 References`, `7.1 References`, `IV. Works Cited`).
+fn normalize_heading(text: &str) -> String {
+    let lowered = text.trim().to_lowercase();
+    let collapsed = lowered.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed
+        .trim_matches(|ch: char| !ch.is_alphanumeric())
+        .to_string();
+    let mut rest = trimmed.as_str();
+    loop {
+        let next = rest.trim_start_matches(|ch: char| {
+            ch.is_ascii_digit() || ch.is_whitespace() || matches!(ch, '.' | ':' | '#' | '-' | '§')
+        });
+        if next.len() == rest.len() {
+            break;
+        }
+        rest = next;
+    }
+    if let Some(roman) = roman_numeral_prefix(rest) {
+        rest = roman;
+    }
+    rest.to_string()
+}
+
+/// `iv. works cited` -> `works cited`; `references` has no numeral prefix and is returned as is.
+fn roman_numeral_prefix(text: &str) -> Option<&str> {
+    let numeral_len = text
+        .chars()
+        .take_while(|ch| {
+            matches!(
+                ch.to_ascii_lowercase(),
+                'i' | 'v' | 'x' | 'l' | 'c' | 'd' | 'm'
+            )
+        })
+        .count();
+    if numeral_len == 0 || numeral_len > 6 {
+        return None;
+    }
+    let rest = &text[numeral_len..];
+    let trimmed = rest.trim_start_matches(['.', ')', ':', '-', ' ']);
+    (trimmed.len() < rest.len()).then_some(trimmed)
+}
+
+fn without_whitespace(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+fn contains_references_name(text: &str, name: &str) -> bool {
+    if !name.is_ascii() {
+        return text.contains(name);
+    }
+    let mut offset = 0usize;
+    while let Some(found) = text[offset..].find(name) {
+        let start = offset + found;
+        let end = start + name.len();
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn starts_with_references_name(text: &str, name: &str) -> bool {
+    let Some(rest) = text.strip_prefix(name) else {
+        return false;
+    };
+    rest.chars().next().is_none_or(|ch| !ch.is_alphanumeric())
 }
 
 fn is_month_word(word: &str) -> bool {
@@ -3156,6 +3533,114 @@ mod tests {
             let mut document = document(vec![section("s", None, text, Vec::new())]);
             document.media_type = MediaType(media.into());
             assert_eq!(pdf6g_sentences(&document), vec![vec![text]], "{media}");
+        }
+    }
+
+    /// ux1 PR 6 (a): a terminal mark before a comma does not end the sentence. A quoted title
+    /// keeps its own `？`/`！`, and the comma after the closing quote still belongs to the
+    /// sentence that quotes it - the comma opens the next clause of the same sentence.
+    #[test]
+    fn a_terminal_mark_before_a_comma_does_not_end_the_sentence() {
+        for (text, expected) in [
+            (
+                "你可以先看看那篇“Alpha 和 Beta？”，有个基本认识。",
+                vec!["你可以先看看那篇“Alpha 和 Beta？”，有个基本认识。"],
+            ),
+            // `、` separates two quoted titles inside one list.
+            (
+                "《甲问？》、《乙答！》两篇都在这里。",
+                vec!["《甲问？》、《乙答！》", "两篇都在这里。"],
+            ),
+            // `；` opens the next clause of the same sentence.
+            (
+                "他问“这样可以吗？”；随后又摇了摇头。",
+                vec!["他问“这样可以吗？”；随后又摇了摇头。"],
+            ),
+            // `：` introduces what the sentence goes on to say.
+            (
+                "（参见“Alpha 还是 Beta？”）：这一条已经过时。",
+                vec!["（参见“Alpha 还是 Beta？”）：这一条已经过时。"],
+            ),
+        ] {
+            let document = document(vec![section("s", None, text, Vec::new())]);
+            assert_eq!(pdf6g_sentences(&document), vec![expected], "{text}");
+        }
+    }
+
+    /// ux1 PR 6 (b): a run of terminal marks after the closers belongs to the sentence that
+    /// just ended, so a full stop stranded behind a closing quote is never a unit of its own.
+    #[test]
+    fn a_terminal_mark_after_a_closer_belongs_to_the_sentence_that_ended() {
+        for (text, expected) in [
+            (
+                "请参阅“Alpha 还是 Beta？”。",
+                vec!["请参阅“Alpha 还是 Beta？”。"],
+            ),
+            ("他低声说：“就这样。”。", vec!["他低声说：“就这样。”。"]),
+            // The closers and the stranded mark both stay, and the next sentence still starts.
+            (
+                "（参见上文。）。下一句在这里。",
+                vec!["（参见上文。）。", "下一句在这里。"],
+            ),
+        ] {
+            let document = document(vec![section("s", None, text, Vec::new())]);
+            assert_eq!(pdf6g_sentences(&document), vec![expected], "{text}");
+        }
+    }
+
+    /// ux1 PR 6 (c): a Latin `.` that continues into another `.` is a path component, not a
+    /// sentence end - `..`, and the `. .` an extraction spaces out.
+    #[test]
+    fn a_latin_period_inside_a_path_does_not_end_the_sentence() {
+        let text = "该函数会把.和. .解析为相应目录。";
+        let document = document(vec![section("s", None, text, Vec::new())]);
+        assert_eq!(pdf6g_sentences(&document), vec![vec![text]]);
+    }
+
+    /// ux1 PR 6, the negative case: none of the three rules invents a merge. A quoted question
+    /// followed by narration still ends its sentence, a full stop behind a closing quote still
+    /// ends it when prose follows, and a real sentence end still splits.
+    #[test]
+    fn the_new_terminal_rules_never_merge_a_real_sentence_end() {
+        for (text, expected) in [
+            (
+                "他问：“这样可以吗？”随后摇了摇头。",
+                vec!["他问：“这样可以吗？”", "随后摇了摇头。"],
+            ),
+            ("他说“好。”她说“不。”", vec!["他说“好。”", "她说“不。”"]),
+            (
+                "Alpha ended. Beta began.",
+                vec!["Alpha ended.", "Beta began."],
+            ),
+        ] {
+            let document = document(vec![section("s", None, text, Vec::new())]);
+            assert_eq!(pdf6g_sentences(&document), vec![expected], "{text}");
+        }
+    }
+
+    /// The three rules are format-independent: the same bytes segment the same way under the
+    /// EPUB, Markdown and PDF prose rules, because they live in the shared splitter.
+    #[test]
+    fn the_terminal_rules_apply_in_every_format() {
+        for (text, expected) in [
+            (
+                "你可以先看看那篇“Alpha 和 Beta？”，有个基本认识。",
+                vec!["你可以先看看那篇“Alpha 和 Beta？”，有个基本认识。"],
+            ),
+            (
+                "请参阅“Alpha 还是 Beta？”。",
+                vec!["请参阅“Alpha 还是 Beta？”。"],
+            ),
+        ] {
+            for media in ["application/epub+zip", "text/markdown", "application/pdf"] {
+                let mut document = document(vec![section("s", None, text, Vec::new())]);
+                document.media_type = MediaType(media.into());
+                assert_eq!(
+                    pdf6g_sentences(&document),
+                    vec![expected.clone()],
+                    "{media}: {text}"
+                );
+            }
         }
     }
 

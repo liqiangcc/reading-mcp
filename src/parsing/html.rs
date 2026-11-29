@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use async_trait::async_trait;
 use encoding_rs::{Encoding, REPLACEMENT, WINDOWS_1252};
 use markup5ever::interface::tree_builder::TreeSink;
+use scraper::node::Node;
 use scraper::{ElementRef, Html, HtmlTreeSink, Selector};
 
 use crate::application::ports::{ApplicationError, Parser, RetrievedResource};
@@ -254,7 +255,9 @@ fn capture_html_metadata(
 fn collect_content(
     root: ElementRef<'_>,
 ) -> Result<(Vec<HeadingEvent>, Vec<NativeBodyBlock>), ApplicationError> {
-    let block_selector = selector("h1, h2, h3, h4, h5, h6, p, pre, blockquote, li, table")?;
+    let block_selector = selector(
+        "h1, h2, h3, h4, h5, h6, p, pre, blockquote, li, table, center, figcaption, caption",
+    )?;
     let mut events: Vec<HeadingEvent> = Vec::new();
     let mut preamble = Vec::new();
     let mut body_ordinal = 0usize;
@@ -276,45 +279,92 @@ fn collect_content(
             continue;
         }
 
-        let Some(kind) = normalized_block_kind(tag) else {
+        let Some(kind) =
+            normalized_block_kind(tag).or_else(|| caption_container_kind(tag, element))
+        else {
             continue;
         };
         if has_native_body_block_ancestor(element) {
             continue;
         }
-        let text = match tag {
-            "pre" => element
-                .text()
-                .collect::<Vec<_>>()
-                .join("")
-                .trim()
-                .to_string(),
-            "table" => normalized_table_text(element)?,
-            _ => normalized_element_text(element),
+        // A quote or a list item that holds paragraphs is one block per paragraph, each keeping
+        // the container's kind: the container's own text is those paragraphs run together, with
+        // no boundary a reader or a segmenter can see. A container whose text is not all inside
+        // its paragraphs (stray text, a nested list, a nested quote) keeps one block, so no text
+        // is dropped.
+        let container_paragraphs = match tag {
+            "blockquote" | "li" => native_container_paragraphs(element),
+            _ => Vec::new(),
         };
-        if text.is_empty() {
+        if !container_paragraphs.is_empty()
+            && container_text_is_all_in_paragraphs(element, &container_paragraphs)
+        {
+            let container_anchor = element.value().attr("id").map(str::to_string);
+            let mut first = true;
+            for paragraph in container_paragraphs {
+                let text = normalized_element_text(paragraph);
+                if text.is_empty() {
+                    continue;
+                }
+                // An `<ol>` item's marker belongs to the item, so it goes on the first paragraph
+                // only.
+                let text = match (first, kind) {
+                    (true, NormalizedBlockKind::ListItem) => {
+                        match ordered_list_ordinal_prefix(element, &text) {
+                            Some(prefix) => format!("{prefix}{text}"),
+                            None => text,
+                        }
+                    }
+                    _ => text,
+                };
+                first = false;
+                body_ordinal += 1;
+                let block = NativeBodyBlock {
+                    kind,
+                    text,
+                    anchor: paragraph
+                        .value()
+                        .attr("id")
+                        .map(str::to_string)
+                        .or_else(|| container_anchor.clone()),
+                    source_ordinal: body_ordinal,
+                };
+                push_native_body_block(&mut events, &mut preamble, block);
+            }
             continue;
         }
-        let text = if kind == NormalizedBlockKind::ListItem {
-            match ordered_list_ordinal_prefix(element, &text) {
-                Some(prefix) => format!("{prefix}{text}"),
-                None => text,
-            }
-        } else {
-            text
-        };
 
-        body_ordinal += 1;
-        let block = NativeBodyBlock {
-            kind,
-            text,
-            anchor: element.value().attr("id").map(str::to_string),
-            source_ordinal: body_ordinal,
+        let texts = match tag {
+            "pre" => vec![preformatted_text(element)],
+            // One block per table row, so a row boundary is visible in the read stream and an
+            // empty cell keeps its column position as an empty field.
+            "table" => normalized_table_rows(element)?,
+            _ => vec![normalized_element_text(element)],
         };
-        if let Some(current) = events.last_mut() {
-            current.body.push(block);
-        } else {
-            preamble.push(block);
+        // A table yields several blocks for one element: only the first of them carries the
+        // element's own anchor, so one native location is never claimed twice.
+        let mut anchor = element.value().attr("id").map(str::to_string);
+        for text in texts {
+            if text.is_empty() {
+                continue;
+            }
+            let text = if kind == NormalizedBlockKind::ListItem {
+                match ordered_list_ordinal_prefix(element, &text) {
+                    Some(prefix) => format!("{prefix}{text}"),
+                    None => text,
+                }
+            } else {
+                text
+            };
+
+            body_ordinal += 1;
+            let block = NativeBodyBlock {
+                kind,
+                text,
+                anchor: anchor.take(),
+                source_ordinal: body_ordinal,
+            };
+            push_native_body_block(&mut events, &mut preamble, block);
         }
     }
 
@@ -437,6 +487,81 @@ fn text_starts_with_ordinal(text: &str, label: &str) -> bool {
     }
 }
 
+fn push_native_body_block(
+    events: &mut [HeadingEvent],
+    preamble: &mut Vec<NativeBodyBlock>,
+    block: NativeBodyBlock,
+) {
+    if let Some(current) = events.last_mut() {
+        current.body.push(block);
+    } else {
+        preamble.push(block);
+    }
+}
+
+/// The `<p>` children of a `blockquote`/`li`, in document order.
+///
+/// A paragraph nested under another block container (`li > blockquote > p`) belongs to that
+/// container, not to this one, so the split below never emits it twice.
+fn native_container_paragraphs(element: ElementRef<'_>) -> Vec<ElementRef<'_>> {
+    let container_id = element.id();
+    element
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .filter(|descendant| descendant.value().name() == "p")
+        .filter(|paragraph| {
+            nearest_native_body_block_ancestor(*paragraph)
+                .is_some_and(|ancestor| ancestor.id() == container_id)
+        })
+        .collect()
+}
+
+/// True when every non-blank text node of `element` sits inside one of `paragraphs`.
+fn container_text_is_all_in_paragraphs(
+    element: ElementRef<'_>,
+    paragraphs: &[ElementRef<'_>],
+) -> bool {
+    let paragraph_ids = paragraphs
+        .iter()
+        .map(|paragraph| paragraph.id())
+        .collect::<Vec<_>>();
+    element.descendants().all(|node| match node.value() {
+        Node::Text(text) => {
+            text.trim().is_empty()
+                || node
+                    .ancestors()
+                    .any(|ancestor| paragraph_ids.contains(&ancestor.id()))
+        }
+        _ => true,
+    })
+}
+
+/// A caption is a block wherever the book puts it.
+///
+/// `center`, `figcaption` and `caption` carry figure/table captions in real books, but none of
+/// them was in the block selector, so the whole caption text was dropped from the document. It
+/// becomes an ordinary `Paragraph` block - no new kind, so no persisted-schema change - and the
+/// reader gets the caption as a normal unit after the image it belongs to.
+///
+/// A container that holds a block child is not a block itself: `<center><p>..</p></center>` keeps
+/// the inner paragraph as the block, so the caption is never merged into one run-on range and an
+/// existing kind is never re-labelled. A `<caption>` inside `<table>` stays suppressed the same
+/// way, because the table owns its cell text.
+fn caption_container_kind(tag: &str, element: ElementRef<'_>) -> Option<NormalizedBlockKind> {
+    let is_caption_container = matches!(tag, "center" | "figcaption" | "caption");
+    (is_caption_container && !has_native_body_block_descendant(element))
+        .then_some(NormalizedBlockKind::Paragraph)
+}
+
+fn has_native_body_block_descendant(element: ElementRef<'_>) -> bool {
+    let element_id = element.id();
+    element
+        .descendants()
+        .filter(|node| node.id() != element_id)
+        .filter_map(ElementRef::wrap)
+        .any(|descendant| normalized_block_kind(descendant.value().name()).is_some())
+}
+
 fn has_native_body_block_ancestor(element: ElementRef<'_>) -> bool {
     let element_id = element.id();
     element
@@ -444,6 +569,15 @@ fn has_native_body_block_ancestor(element: ElementRef<'_>) -> bool {
         .filter(|node| node.id() != element_id)
         .filter_map(ElementRef::wrap)
         .any(|ancestor| normalized_block_kind(ancestor.value().name()).is_some())
+}
+
+fn nearest_native_body_block_ancestor(element: ElementRef<'_>) -> Option<ElementRef<'_>> {
+    let element_id = element.id();
+    element
+        .ancestors()
+        .filter(|node| node.id() != element_id)
+        .filter_map(ElementRef::wrap)
+        .find(|ancestor| normalized_block_kind(ancestor.value().name()).is_some())
 }
 
 fn build_html_sections(
@@ -634,21 +768,298 @@ fn normalized_block_kind(tag: &str) -> Option<NormalizedBlockKind> {
 }
 
 fn normalized_element_text(element: ElementRef<'_>) -> String {
-    collapse_whitespace(&element.text().collect::<Vec<_>>().join(""))
+    let mut marked = String::new();
+    collect_marked_text(element, &mut marked);
+    tighten_note_markers(&collapse_whitespace(&marked))
 }
 
-fn normalized_table_text(element: ElementRef<'_>) -> Result<String, ApplicationError> {
-    let cells = selector("th, td")?;
-    let values = element
-        .select(&cells)
-        .map(normalized_element_text)
-        .filter(|value| !value.is_empty())
-        .collect::<Vec<_>>();
-    if values.is_empty() {
-        Ok(normalized_element_text(element))
-    } else {
-        Ok(values.join(" "))
+/// A note marker that the book wrapped in its own element (`<sup>`, a same-page `<a>`).
+///
+/// Text nodes are concatenated without a separator, so once the elements are gone nothing tells a
+/// marker from an ordinary bracket. Tagging the marker here lets [`tighten_note_markers`] drop the
+/// spaces the source left around it, and only there: a bracket the author typed as text, or a link
+/// to another page, keeps its spacing.
+const NOTE_MARKER_OPEN: char = '\u{e000}';
+const NOTE_MARKER_CLOSE: char = '\u{e001}';
+
+fn collect_marked_text(element: ElementRef<'_>, out: &mut String) {
+    for child in element.children() {
+        if let Some(text) = child.value().as_text() {
+            out.push_str(text);
+        } else if let Some(child) = ElementRef::wrap(child) {
+            if is_note_marker_element(child) {
+                out.push(NOTE_MARKER_OPEN);
+                out.push_str(&collapse_whitespace(
+                    &child.text().collect::<Vec<_>>().join(""),
+                ));
+                out.push(NOTE_MARKER_CLOSE);
+            } else {
+                collect_marked_text(child, out);
+            }
+        }
     }
+}
+
+fn is_note_marker_element(element: ElementRef<'_>) -> bool {
+    let tag = element.value().name();
+    if tag != "sup" && tag != "a" {
+        return false;
+    }
+    if tag == "a"
+        && element
+            .value()
+            .attr("href")
+            .is_some_and(|href| !href.trim_start().starts_with('#'))
+    {
+        // A link to another page is content, not a note reference.
+        return false;
+    }
+    let token = collapse_whitespace(&element.text().collect::<Vec<_>>().join(""));
+    is_note_marker_token(&token)
+}
+
+/// The marker shapes the parser can recognise without a note table: `①`–`⑳`, `[n]`, `【n】`, and a
+/// one-to-four-letter superscript such as the `i` of an inline endnote.
+fn is_note_marker_token(token: &str) -> bool {
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let rest = chars.as_str();
+    match first {
+        '\u{2460}'..='\u{2473}' => rest.is_empty(),
+        '[' => rest.strip_suffix(']').is_some_and(is_marker_number),
+        '【' => rest.strip_suffix('】').is_some_and(is_marker_number),
+        'a'..='z' => rest.len() <= 3 && rest.bytes().all(|byte| byte.is_ascii_lowercase()),
+        _ => false,
+    }
+}
+
+fn is_marker_number(digits: &str) -> bool {
+    !digits.is_empty() && digits.len() <= 3 && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Removes the source's separator spaces around a tagged note marker: one between a CJK character
+/// and the marker, and one between the marker and the punctuation that closes the clause.
+fn tighten_note_markers(value: &str) -> String {
+    if !value.contains(NOTE_MARKER_OPEN) {
+        return value.to_string();
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] != NOTE_MARKER_OPEN {
+            out.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        let Some(offset) = chars[index..]
+            .iter()
+            .position(|&ch| ch == NOTE_MARKER_CLOSE)
+        else {
+            out.extend(chars[index..].iter());
+            break;
+        };
+        let end = index + offset;
+        if out.ends_with(' ') && out.chars().rev().nth(1).is_some_and(is_cjk_text) {
+            out.pop();
+        }
+        out.extend(&chars[index + 1..end]);
+        index = end + 1;
+        if chars.get(index) == Some(&' ')
+            && chars
+                .get(index + 1)
+                .copied()
+                .is_some_and(is_clause_punctuation)
+        {
+            index += 1;
+        }
+    }
+    out
+}
+
+fn is_cjk_text(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2010..=0x2027
+            | 0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+    )
+}
+
+fn is_clause_punctuation(ch: char) -> bool {
+    matches!(ch, '。' | '，' | '、' | '；' | '：' | ',' | ';' | ':')
+}
+
+/// A whitespace character that indents a line rather than separating markup: the books use
+/// `U+00A0` runs and tabs for the indentation of a code line, while pretty-printed markup uses
+/// spaces and newlines.
+fn is_line_indent(value: char) -> bool {
+    value.is_whitespace() && !matches!(value, ' ' | '\n' | '\r')
+}
+
+/// Text of a `<pre>` block, with its line structure kept.
+///
+/// Many EPUB listings put one line of code in one element
+/// (`<pre><code><div>alpha();</div><div>beta();</div></code></pre>`), so joining only the text
+/// nodes glued the lines together (`alpha();beta();`). A `<br>` and a block-level child (`div`,
+/// `p`) end the current line; a literal newline in a text node is kept. Inline elements still
+/// concatenate as before, and the whole listing stays one block.
+fn preformatted_text(element: ElementRef<'_>) -> String {
+    // A `<pre>` that uses elements for its lines is usually pretty-printed too: the newlines
+    // and indentation *between* those elements are markup, not code. Drop such whitespace-only
+    // text nodes, otherwise every listing would gain a blank line between its lines.
+    let has_block_children = element
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .any(|node| matches!(node.value().name(), "div" | "p" | "br"));
+    let mut lines = PreformattedLines::default();
+    collect_preformatted_lines(element, has_block_children, &mut lines);
+    lines.finish()
+}
+
+#[derive(Default)]
+struct PreformattedLines {
+    text: String,
+}
+
+impl PreformattedLines {
+    fn push_text(&mut self, value: &str) {
+        for (index, part) in value.split('\n').enumerate() {
+            if index > 0 {
+                // A literal newline is content: keep a blank line as a blank line.
+                self.end_line();
+            }
+            self.text.push_str(part);
+        }
+    }
+
+    fn end_line(&mut self) {
+        self.text.push('\n');
+    }
+
+    /// A block boundary only starts a new line when the current line has content, so the
+    /// element after a closing `</div>` does not leave an empty line behind.
+    ///
+    /// A trailing run of line indentation (`U+00A0`, a tab) belongs to the line that starts
+    /// here, not to the one that just ended.
+    fn end_open_line(&mut self) {
+        let keep = self.text.trim_end_matches(is_line_indent).len();
+        if keep == 0 || self.text[..keep].ends_with('\n') {
+            return;
+        }
+        self.text.insert(keep, '\n');
+    }
+
+    fn finish(self) -> String {
+        self.text.trim().to_string()
+    }
+}
+
+fn collect_preformatted_lines(
+    element: ElementRef<'_>,
+    has_block_children: bool,
+    lines: &mut PreformattedLines,
+) {
+    for child in element.children() {
+        match child.value() {
+            Node::Text(text) => {
+                let value: &str = &text.text;
+                if has_block_children && value.trim().is_empty() {
+                    // Markup whitespace between the line elements: drop it, but keep the
+                    // indentation of the next line.
+                    let kept: String = value
+                        .chars()
+                        .filter(|value| is_line_indent(*value))
+                        .collect();
+                    if !kept.is_empty() {
+                        lines.push_text(&kept);
+                    }
+                    continue;
+                }
+                lines.push_text(value);
+            }
+            Node::Element(data) => {
+                let tag = data.name();
+                if tag == "br" {
+                    lines.end_line();
+                    continue;
+                }
+                let block_level = matches!(tag, "div" | "p");
+                if block_level {
+                    lines.end_open_line();
+                }
+                if let Some(child_element) = ElementRef::wrap(child) {
+                    collect_preformatted_lines(child_element, has_block_children, lines);
+                }
+                if block_level {
+                    lines.end_open_line();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// One line per `<tr>`, cells joined by ` | `. An empty cell stays an empty field, so column
+/// positions survive; a table with no row at all keeps its whole text as one line.
+///
+/// A direct `<caption>` is its own leading line: the caption is a block, never part of a row,
+/// so the reader meets the caption first and then one unit per row.
+fn normalized_table_rows(element: ElementRef<'_>) -> Result<Vec<String>, ApplicationError> {
+    let rows = selector("tr")?;
+    let cells = selector("th, td")?;
+    let table_id = element.id();
+    let mut lines = Vec::new();
+    for caption in element
+        .children()
+        .filter_map(ElementRef::wrap)
+        .filter(|child| child.value().name() == "caption")
+    {
+        let text = normalized_element_text(caption);
+        if !text.is_empty() {
+            lines.push(text);
+        }
+    }
+    for row in element.select(&rows) {
+        // A nested table's rows belong to that table, not to this one.
+        if nearest_element_named(row, "table").map(|table| table.id()) != Some(table_id) {
+            continue;
+        }
+        let row_id = row.id();
+        let mut fields = Vec::new();
+        for cell in row.select(&cells) {
+            if nearest_element_named(cell, "tr").map(|row| row.id()) == Some(row_id) {
+                fields.push(normalized_element_text(cell));
+            }
+        }
+        if fields.is_empty() || fields.iter().all(String::is_empty) {
+            continue;
+        }
+        lines.push(fields.join(" | ").trim().to_string());
+    }
+    if lines.is_empty() {
+        let whole = normalized_element_text(element);
+        return Ok(if whole.is_empty() {
+            Vec::new()
+        } else {
+            vec![whole]
+        });
+    }
+    Ok(lines)
+}
+
+fn nearest_element_named<'a>(element: ElementRef<'a>, name: &str) -> Option<ElementRef<'a>> {
+    element
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|ancestor| ancestor.value().name() == name)
 }
 
 fn collapse_whitespace(value: &str) -> String {

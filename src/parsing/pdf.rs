@@ -60,7 +60,15 @@ use super::common::{content_hash, document_id, slugify, title_from_metadata};
 /// only if its normalized text changed: a changed handle answers `stale_handle` with a `retry`
 /// when the remap can prove where the text is (#283), while a PDF whose text is identical keeps
 /// its handles.
-pub const PDF_TEXT_EXTRACTION_VERSION: &str = "pdf-text-extraction/v8";
+///
+/// v8 -> v9 is the deploy-time bump for #302 (`pdx1`): a `/ToUnicode` map that names a control
+/// character (a broken map names U+0000 for the period glyph) used to publish that character into
+/// the text. At the decode choke point every C0 control except the five text whitespace characters
+/// now becomes a space, so the same bytes extract to different text for exactly those fonts. The
+/// bump keys the parsed cache and the stored open results and every older PDF re-extracts on first
+/// access. Its handles change only if its normalized text changed: a changed handle answers
+/// `stale_handle` with a `retry` when the remap can prove where the text is (#283).
+pub const PDF_TEXT_EXTRACTION_VERSION: &str = "pdf-text-extraction/v9";
 const MAX_PAGE_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const PDF_STRUCTURE_PROVENANCE_METADATA_KEY: &str = "pdf_structure_provenance";
 const PDF_STRUCTURE_NATIVE_TOC: &str = "native_toc";

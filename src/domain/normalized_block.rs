@@ -8,7 +8,20 @@ use crate::json::to_string_exact;
 
 use super::{Document, NormalizedTextRange, SectionId};
 
-pub const NORMALIZED_BLOCK_MODEL_VERSION: &str = "normalized-block-model/v1";
+/// The block projection's schema. A stored map of another version is rejected when it is decoded
+/// (`validate_normalized_block_map`), and the projection is hashed into the normalized document
+/// hash (`hash_normalized_block_projection`), so a bump changes every affected document's hash and
+/// every handle of it.
+///
+/// v1 -> v2 is the deploy-time bump for the D3 EPUB block work (the `ep` series): #305 (`ep6`)
+/// numbers an `<ol>` item that carries no `start`/`value`, #307 (`ep3`) keeps a figure or table
+/// caption as a block wherever the book puts it, #308 (`ep5`) takes note-reference markers out of
+/// the block text, #309 (`ep7`) splits a quote or list item that holds paragraphs into one block per
+/// paragraph, #310 (`ep1`) keeps the lines of a `<pre>` block instead of joining them, and #311
+/// (`ep2`) makes one block per table row. Each one changes the block list a document projects, and
+/// the rendered section text with it, so every handle of an affected EPUB changes and its stored
+/// block map is rejected.
+pub const NORMALIZED_BLOCK_MODEL_VERSION: &str = "normalized-block-model/v2";
 pub const NORMALIZED_BLOCK_MAP_METADATA_KEY: &str = "normalized_block_map";
 pub const NORMALIZED_BLOCK_MAP_VERSION_METADATA_KEY: &str = "normalized_block_map_version";
 pub const NORMALIZED_BLOCK_COUNT_METADATA_KEY: &str = "normalized_blocks";

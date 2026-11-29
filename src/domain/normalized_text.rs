@@ -6,7 +6,18 @@ use sha2::{Digest, Sha256};
 
 use super::{Document, OcrDerivation, Section};
 
-pub const NORMALIZATION_VERSION: &str = "reading-mcp-normalization/v11";
+/// Changes whenever the same bytes normalize to a different document. It is part of the parsed cache
+/// key (`CachingParser::cache_key`) and of the stored open-result key, and a persisted document
+/// stamped with another value refuses to load (`StaleDocument`), so the source must be reopened.
+///
+/// v11 -> v12 is the deploy-time bump for the D3 EPUB outline work: #312 (`ux1a`) accepts a
+/// navigation document that declares a doctype (it used to be rejected, so the outline fell back to
+/// the spine), #323 (`ux1b`) titles an unheaded page from its navigation entry instead of
+/// `epub:<path>`, and #326 (`ux1c`) nests an in-chapter heading under the chapter the navigation
+/// names instead of the heading it happens to follow. A section's title and level are hashed into
+/// the normalized document hash (`hash_section`), so every handle of an affected EPUB changes; its
+/// unit text is unchanged, so `handle_remap_v1` supplies the `retry`.
+pub const NORMALIZATION_VERSION: &str = "reading-mcp-normalization/v12";
 pub const NORMALIZED_DOCUMENT_HASH_VERSION: &str = "normalized-document-hash/v3";
 pub const NORMALIZED_TEXT_COORDINATE_SPACE: &str = "section-content-unicode-scalar/v1";
 

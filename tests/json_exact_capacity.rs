@@ -45,7 +45,7 @@ fn empty_map_is_byte_identical() {
     let json = assert_same_json(&NormalizedBlockMap::new(Vec::new()));
     assert_eq!(
         json,
-        r#"{"schema_version":"normalized-block-model/v1","blocks":[]}"#
+        r#"{"schema_version":"normalized-block-model/v2","blocks":[]}"#
     );
 }
 

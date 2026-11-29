@@ -760,10 +760,10 @@ fn stored_section_text_bytes(
     i64_to_usize(bytes, "section text bytes")
 }
 
-/// How a lexical scan may use the per-document scan text cache, threads and score pruning.
+/// How a lexical scan may use the per-document scan text cache and threads.
 ///
-/// The plain options — no cache, one thread, no pruning — are exactly the scan of R2c step 3, and
-/// exist so that tests can prove the fast scan equal to it.
+/// The plain options — no cache, one thread — are exactly the scan of R2c step 3, and exist so that
+/// tests can prove the fast scan equal to it.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanOptions {
@@ -771,27 +771,22 @@ pub struct ScanOptions {
     pub cache: bool,
     /// The most threads a scan may use; 1 is serial.
     pub threads: usize,
-    /// Whether units whose score bound cannot reach the current threshold are skipped.
-    pub prune: bool,
 }
 
 impl ScanOptions {
-    /// The scan production uses: the cache and the pruning always, and the thread count the
-    /// environment asks for.
+    /// The scan production uses: the cache always, and the thread count the environment asks for.
     pub fn production() -> Self {
         Self {
             cache: true,
             threads: scan_thread_count(),
-            prune: true,
         }
     }
 
-    /// The scan of R2c step 3: no cache, one thread, no pruning.
+    /// The scan of R2c step 3: no cache, one thread.
     pub fn plain() -> Self {
         Self {
             cache: false,
             threads: 1,
-            prune: false,
         }
     }
 }
@@ -3010,14 +3005,18 @@ impl SqliteTextUnitIndex {
     }
 
     /// The best `limit` paragraph and sentence candidates, best first, plus the section ids they
-    /// index. `Ok(None)` when this document's units are not stored for the current
-    /// `TEXT_SEGMENTATION_VERSION`, or were stored for another normalized document hash.
+    /// index, plus the count of retrievable matching units. `Ok(None)` when this document's units
+    /// are not stored for the current `TEXT_SEGMENTATION_VERSION`, or were stored for another
+    /// normalized document hash.
     ///
     /// The scan reads the stored section text and the stored unit boundaries directly. Every layout
     /// chunk is decoded into one whole-section layout, so the scan answers exactly what the v3
     /// whole-layout row answered.
-    /// The scan's cache, thread count and pruning are the caller's: production passes
+    /// The scan's cache and thread count are the caller's: production passes
     /// [`ScanOptions::production`], and the differential tests pass the plain scan of R2c step 3.
+    /// Each section keeps its best `limit` hits and `matches` counts every retrievable matching
+    /// unit (a sentence, or a paragraph no sentence belongs to), so a caller can report a true
+    /// match count and interleave hits across sections.
     pub(crate) async fn scan_lexical(
         &self,
         document_id: &DocumentId,
@@ -3026,7 +3025,7 @@ impl SqliteTextUnitIndex {
         mode: MatchMode,
         limit: usize,
         options: ScanOptions,
-    ) -> Result<Option<(Vec<SectionId>, Vec<ScannedUnitHit>)>, ApplicationError> {
+    ) -> Result<Option<(Vec<SectionId>, Vec<ScannedUnitHit>, usize)>, ApplicationError> {
         let _foreground = self.foreground.enter();
         let document_id = document_id.clone();
         let expected_hash = expected_hash.clone();
@@ -3050,12 +3049,11 @@ impl SqliteTextUnitIndex {
                     mode,
                     limit,
                     store: store.as_ref(),
-                    prune: options.prune,
                     collect_timings: false,
                 };
-                let (section_ids, hits, _timings) =
+                let (section_ids, hits, matches, _timings) =
                     scan_stored_sections(connection, &meta, &pass, options)?;
-                Ok(Some((section_ids, hits)))
+                Ok(Some((section_ids, hits, matches)))
             },
         )
         .await
@@ -3096,10 +3094,9 @@ impl SqliteTextUnitIndex {
                     mode: MatchMode::Strict,
                     limit,
                     store: store.as_ref(),
-                    prune: options.prune,
                     collect_timings: true,
                 };
-                let (_section_ids, _hits, timings) =
+                let (_section_ids, _hits, _matches, timings) =
                     scan_stored_sections(connection, &meta, &pass, options)?;
                 Ok(Some(timings))
             },
@@ -3269,8 +3266,6 @@ struct ScanPass<'a> {
     mode: MatchMode,
     limit: usize,
     store: Option<&'a Arc<ScanTextStore>>,
-    /// Whether units whose score bound cannot reach the thread's threshold may be skipped.
-    prune: bool,
     collect_timings: bool,
 }
 
@@ -3416,15 +3411,16 @@ fn stored_section_text(
 }
 
 /// The scan of one section list by one thread: the hits it keeps and its timings. Each thread of a
-/// parallel pass owns one, so no hit vector is shared.
+/// parallel pass owns one, so no hit vector is shared. Every matching unit is counted, and every
+/// section keeps its best `limit` hits, so the caller can report a true match count and interleave
+/// hits across sections; no unit is ever skipped by a score threshold, because a section's best hit
+/// is needed however low it scores.
 struct SectionScanner<'a> {
     pass: &'a ScanPass<'a>,
-    /// How many hits this thread keeps before it sorts and truncates them to `limit`.
-    flush_at: usize,
     hits: Vec<ScannedUnitHit>,
-    /// The `limit`-th best score this thread holds, once it holds `limit` hits: units that cannot
-    /// reach it are skipped, and only those scoring strictly below it.
-    threshold: Option<f32>,
+    /// Retrievable matching units this thread counted: every matching sentence, and every matching
+    /// paragraph no sentence belongs to.
+    matches: usize,
     timer: ScanTimer,
 }
 
@@ -3432,37 +3428,10 @@ impl<'a> SectionScanner<'a> {
     fn new(pass: &'a ScanPass<'a>) -> Self {
         Self {
             pass,
-            flush_at: pass.limit.saturating_mul(4).saturating_add(64),
             hits: Vec::new(),
-            threshold: None,
+            matches: 0,
             timer: ScanTimer::new(pass.collect_timings),
         }
-    }
-
-    /// The score a unit must reach to be worth scoring, when this thread already holds enough hits.
-    fn prune_below(&self) -> Option<f32> {
-        if self.pass.prune {
-            self.threshold
-        } else {
-            None
-        }
-    }
-
-    /// Whether a unit whose bound is `bound` cannot reach this thread's threshold and may be skipped.
-    fn skips(&self, bound: f32) -> bool {
-        self.prune_below()
-            .is_some_and(|threshold| bound < threshold)
-    }
-
-    /// The most a unit inside this paragraph can score, given the prefilter passed on it.
-    fn paragraph_bound(&self, lowered: &str) -> f32 {
-        let query = self.pass.query;
-        let tokens = match self.pass.mode {
-            // The prefilter on this very paragraph proved that every query token is in it.
-            MatchMode::Strict => query.token_count(),
-            MatchMode::Relaxed => query.contained_token_count(lowered),
-        };
-        query.container_bound(lowered, tokens)
     }
 
     /// Scans one section's paragraphs and sentences. `section` is its index in the section id list.
@@ -3471,7 +3440,6 @@ impl<'a> SectionScanner<'a> {
         section: &PlannedSection,
         text: &ScanSectionText,
         layout: &SectionLayout,
-        section_ids: &[SectionId],
     ) -> Result<(), ApplicationError> {
         let query = self.pass.query;
         let mode = self.pass.mode;
@@ -3484,17 +3452,16 @@ impl<'a> SectionScanner<'a> {
                 section.char_len
             )));
         }
-        // No unit inside a section can score above its bound, and a unit scoring below this thread's
-        // threshold cannot reach the final `limit` either. Only a bound strictly below it may skip.
-        if self.skips(section.bound) {
-            return Ok(());
-        }
         let mut prefilters = ParagraphPrefilters::new(ParagraphPrefilters::ranges_increase(
             layout
                 .paragraphs
                 .iter()
                 .map(|paragraph| (paragraph.start, paragraph.end)),
         ));
+        // The paragraph indexes a sentence belongs to, built only when a paragraph matches, so the
+        // match count can skip the paragraph copy of a unit its sentences already count.
+        let mut sentence_parents: Option<HashSet<usize>> = None;
+        let mut section_hits: Vec<ScannedUnitHit> = Vec::new();
 
         self.timer.begin();
         for paragraph in &layout.paragraphs {
@@ -3507,14 +3474,8 @@ impl<'a> SectionScanner<'a> {
                 MatchMode::Strict => query.may_contain_all(&lowered),
                 MatchMode::Relaxed => query.may_contain_any(&lowered),
             };
-            // The paragraph's own bound covers its sentences too, so a pruned paragraph records a
-            // failing prefilter and its sentences are skipped with it.
-            let pruned = prefilter
-                && self
-                    .prune_below()
-                    .is_some_and(|threshold| self.paragraph_bound(&lowered) < threshold);
-            prefilters.insert(paragraph.start, paragraph.end, prefilter && !pruned);
-            if !prefilter || pruned {
+            prefilters.insert(paragraph.start, paragraph.end, prefilter);
+            if !prefilter {
                 continue;
             }
             let score = match mode {
@@ -3530,15 +3491,30 @@ impl<'a> SectionScanner<'a> {
                 continue;
             };
             self.timer.tally(|timings| timings.hits_pushed += 1);
-            self.hits.push(ScannedUnitHit {
-                section: section.section,
-                kind: SearchHitKind::Paragraph,
-                paragraph_index: paragraph.paragraph_index,
-                sentence_index: None,
-                start: paragraph.start,
-                score,
+            // A paragraph sentences belong to is streamed sentence by sentence, so it is not a
+            // retrievable unit of its own and does not count as a match; its sentences do.
+            let parents = sentence_parents.get_or_insert_with(|| {
+                layout
+                    .sentences
+                    .iter()
+                    .map(|sentence| sentence.paragraph_index)
+                    .collect()
             });
-            self.flush_if_needed(ScanPhase::Paragraphs, section_ids);
+            if !parents.contains(&paragraph.paragraph_index) {
+                self.matches += 1;
+            }
+            push_section_hit(
+                &mut section_hits,
+                self.pass.limit,
+                ScannedUnitHit {
+                    section: section.section,
+                    kind: SearchHitKind::Paragraph,
+                    paragraph_index: paragraph.paragraph_index,
+                    sentence_index: None,
+                    start: paragraph.start,
+                    score,
+                },
+            );
         }
         self.timer.end(ScanPhase::Paragraphs);
 
@@ -3573,70 +3549,57 @@ impl<'a> SectionScanner<'a> {
                 continue;
             };
             self.timer.tally(|timings| timings.hits_pushed += 1);
-            self.hits.push(ScannedUnitHit {
-                section: section.section,
-                kind: SearchHitKind::Sentence,
-                paragraph_index: sentence.paragraph_index,
-                sentence_index: Some(sentence.sentence_index),
-                start: sentence.start,
-                score,
-            });
-            self.flush_if_needed(ScanPhase::Sentences, section_ids);
+            self.matches += 1;
+            push_section_hit(
+                &mut section_hits,
+                self.pass.limit,
+                ScannedUnitHit {
+                    section: section.section,
+                    kind: SearchHitKind::Sentence,
+                    paragraph_index: sentence.paragraph_index,
+                    sentence_index: Some(sentence.sentence_index),
+                    start: sentence.start,
+                    score,
+                },
+            );
         }
         self.timer.end(ScanPhase::Sentences);
+
+        // Only the best `limit` hits of this section can ever be returned: diversity interleaving
+        // takes the best hit per section first, so a hit beyond the section's own top `limit`
+        // would land beyond the position `limit` of any ordering. `push_section_hit` kept exactly
+        // those, in order.
+        self.hits.append(&mut section_hits);
         Ok(())
     }
 
-    /// Sorts and truncates this thread's hits once it holds too many.
-    fn flush_if_needed(&mut self, phase: ScanPhase, section_ids: &[SectionId]) {
-        if self.hits.len() < self.flush_at {
-            return;
-        }
-        self.timer.end(phase);
-        let sort_start = self.timer.now();
-        sort_scanned_hits(&mut self.hits, section_ids);
-        self.timer.add_since(ScanPhase::Sort, sort_start);
-        self.hits.truncate(self.pass.limit);
-        self.update_threshold();
-        self.timer.begin();
-    }
-
-    /// Raises the score a unit must reach once this thread holds `limit` hits: the `limit`-th best of
-    /// them, which is at most the final `limit`-th best of the whole scan.
-    fn update_threshold(&mut self) {
-        self.threshold = if self.hits.len() >= self.pass.limit {
-            self.hits.last().map(|hit| hit.score)
-        } else {
-            None
-        };
-    }
-
-    /// The hits of this thread, best first and at most `limit` of them.
+    /// The hits of this thread, best first; each section contributes at most `limit` of them, the
+    /// most that can ever reach a page.
     fn finish(mut self, section_ids: &[SectionId]) -> (Vec<ScannedUnitHit>, ScanTimings) {
         let sort_start = self.timer.now();
         sort_scanned_hits(&mut self.hits, section_ids);
         self.timer.add_since(ScanPhase::Sort, sort_start);
-        self.hits.truncate(self.pass.limit);
         (self.hits, self.timer.finish())
     }
 }
 
 /// One pass over the stored section text: the paragraphs and sentences of `meta`'s document that
-/// `mode` accepts, best `limit` first, and the section ids they index.
+/// `mode` accepts, best first and at most `limit` per section, the section ids they index and the
+/// count of retrievable matching units.
 fn scan_stored_sections(
     connection: &Connection,
     meta: &StoredUnitDocument,
     pass: &ScanPass<'_>,
     options: ScanOptions,
-) -> Result<(Vec<SectionId>, Vec<ScannedUnitHit>, ScanTimings), ApplicationError> {
+) -> Result<(Vec<SectionId>, Vec<ScannedUnitHit>, usize, ScanTimings), ApplicationError> {
     let sections: Vec<(i64, SectionId, usize)> = stored_sections(connection, meta.doc_key)?
         .into_iter()
         .filter(|(_, _, char_len)| *char_len > 0)
         .collect();
     let threads = scan_threads(&sections, pass.store, options);
-    // The plain scan of R2c step 3: no cache, one thread and no pruning, section by section in one
-    // pass. Every other configuration plans the sections first, which the store makes cheap.
-    if threads <= 1 && pass.store.is_none() && !options.prune {
+    // The plain scan of R2c step 3: no cache, one thread, section by section in one pass. Every
+    // other configuration plans the sections first, which the store makes cheap.
+    if threads <= 1 && pass.store.is_none() {
         return scan_sections_interleaved(connection, meta, &sections, pass);
     }
     let mut timer = ScanTimer::new(pass.collect_timings);
@@ -3651,14 +3614,14 @@ fn scan_stored_sections(
     } else {
         scan_planned_parallel(connection, meta, &planned, &section_ids, pass, threads)
     };
-    let (hits, scan_timings) = match scanned? {
+    let (hits, matches, scan_timings) = match scanned? {
         Some(scanned) => scanned,
         // The store lost a section the plan filled, which cannot happen while it holds the document;
         // scanning it one section at a time is still correct.
         None => return scan_sections_interleaved(connection, meta, &sections, pass),
     };
     timer.merge(scan_timings);
-    Ok((section_ids, hits, timer.finish()))
+    Ok((section_ids, hits, matches, timer.finish()))
 }
 
 /// The sections a pass will visit, in the order a thread visits them, plus the section ids they index
@@ -3735,8 +3698,8 @@ fn plan_sections(
         });
         section_ids.push(section_id.clone());
     }
-    // Visit the highest bound first, so a thread's threshold rises early. The final sort makes the
-    // visiting order irrelevant to the result.
+    // Visit the highest bound first, so the sections most likely to hold the best hits are read
+    // first. The final sort makes the visiting order irrelevant to the result.
     planned.sort_by(|left, right| {
         right
             .bound
@@ -3753,24 +3716,22 @@ fn scan_planned_serial(
     planned: &[PlannedSection],
     section_ids: &[SectionId],
     pass: &ScanPass<'_>,
-) -> Result<Option<(Vec<ScannedUnitHit>, ScanTimings)>, ApplicationError> {
+) -> Result<Option<(Vec<ScannedUnitHit>, usize, ScanTimings)>, ApplicationError> {
     let mut timer = ScanTimer::new(pass.collect_timings);
     let mut scanner = SectionScanner::new(pass);
     for section in planned {
-        if scanner.skips(section.bound) {
-            continue;
-        }
         timer.begin();
         let text = scan_section_text(connection, pass.store, meta.doc_key, section.section_key)?;
         timer.end(ScanPhase::ReadText);
         timer.begin();
         let layout = load_whole_section_layout(connection, meta.doc_key, section.section_key)?;
         timer.end(ScanPhase::LayoutDecode);
-        scanner.scan_section(section, &text, &layout, section_ids)?;
+        scanner.scan_section(section, &text, &layout)?;
     }
+    let matches = scanner.matches;
     let (hits, scan_timings) = scanner.finish(section_ids);
     timer.merge(scan_timings);
-    Ok(Some((hits, timer.finish())))
+    Ok(Some((hits, matches, timer.finish())))
 }
 
 /// Scans the planned sections on `threads` threads: this thread reads the stored layouts and the
@@ -3782,7 +3743,7 @@ fn scan_planned_parallel(
     section_ids: &[SectionId],
     pass: &ScanPass<'_>,
     threads: usize,
-) -> Result<Option<(Vec<ScannedUnitHit>, ScanTimings)>, ApplicationError> {
+) -> Result<Option<(Vec<ScannedUnitHit>, usize, ScanTimings)>, ApplicationError> {
     let Some(store) = pass.store else {
         return Ok(None);
     };
@@ -3801,12 +3762,13 @@ fn scan_planned_parallel(
         |scanner: &mut SectionScanner<'_>, index, layout: SectionLayout| {
             let section = &planned[index];
             match stored_section_text(store, section.section_key) {
-                Ok(text) => scanner.scan_section(section, &text, &layout, section_ids),
+                Ok(text) => scanner.scan_section(section, &text, &layout),
                 Err(error) => Err(error),
             }
         },
     )?;
     let mut hits: Vec<ScannedUnitHit> = Vec::new();
+    let mut matches = 0usize;
     let mut merged = ScanTimings::default();
     let mut failed = None;
     for (scanner, results) in workers {
@@ -3817,6 +3779,7 @@ fn scan_planned_parallel(
                 failed = Some(error);
             }
         }
+        matches += scanner.matches;
         let (worker_hits, worker_timings) = scanner.finish(section_ids);
         hits.extend(worker_hits);
         merged.merge(worker_timings);
@@ -3827,9 +3790,8 @@ fn scan_planned_parallel(
     let sort_start = timer.now();
     sort_scanned_hits(&mut hits, section_ids);
     timer.add_since(ScanPhase::Sort, sort_start);
-    hits.truncate(pass.limit);
     timer.merge(merged);
-    Ok(Some((hits, timer.finish())))
+    Ok(Some((hits, matches, timer.finish())))
 }
 
 /// Today's scan: one pass over the sections in section order, reading, filtering and scanning each in
@@ -3839,7 +3801,7 @@ fn scan_sections_interleaved(
     meta: &StoredUnitDocument,
     sections: &[(i64, SectionId, usize)],
     pass: &ScanPass<'_>,
-) -> Result<(Vec<SectionId>, Vec<ScannedUnitHit>, ScanTimings), ApplicationError> {
+) -> Result<(Vec<SectionId>, Vec<ScannedUnitHit>, usize, ScanTimings), ApplicationError> {
     let mut timer = ScanTimer::new(pass.collect_timings);
     let mut section_ids: Vec<SectionId> = Vec::new();
     let mut scanner = SectionScanner::new(pass);
@@ -3864,17 +3826,17 @@ fn scan_sections_interleaved(
             section: section_ids.len(),
             section_key: *section_key,
             char_len: *char_len,
-            // The interleaved scan never prunes: it is the plain scan and the fallback for a document
-            // over the cap, and both scan every accepted section.
+            // The bound is never used to skip a section: every section's best hit is needed.
             bound: f32::INFINITY,
         };
         section_ids.push(section_id.clone());
-        scanner.scan_section(&section, &text, &layout, &section_ids)?;
+        scanner.scan_section(&section, &text, &layout)?;
     }
 
+    let matches = scanner.matches;
     let (hits, scan_timings) = scanner.finish(&section_ids);
     timer.merge(scan_timings);
-    Ok((section_ids, hits, timer.finish()))
+    Ok((section_ids, hits, matches, timer.finish()))
 }
 
 /// Which candidates a lexical scan accepts.
@@ -4003,6 +3965,38 @@ fn unit_score_after_all_prefilter(
 /// the whole lowered query proves the phrase.
 fn strict_phrase_known(query: &LexicalQuery) -> Option<bool> {
     query.phrase_is_token().map(|_| true)
+}
+
+/// Inserts `hit` into one section's hit vector, keeping the best `limit` hits in scan order.
+///
+/// Within a section the ordering is score, then kind, then the unit start — the section id is
+/// constant — and the vector is bounded, so a hit that ties the worst kept hit is dropped instead
+/// of displacing it: both orders are valid tie orders, and never displacing a tie is what keeps a
+/// frequent-word scan at `limit` hits per section instead of sorting every occurrence.
+fn push_section_hit(hits: &mut Vec<ScannedUnitHit>, limit: usize, hit: ScannedUnitHit) {
+    if limit == 0 {
+        return;
+    }
+    if hits.len() == limit && !hit_beats(&hit, hits.last().expect("a full vector has a last hit")) {
+        return;
+    }
+    // The first strictly worse hit: ties of the new hit stay before it, preserving scan order.
+    let position = hits
+        .iter()
+        .position(|kept| hit_beats(&hit, kept))
+        .unwrap_or(hits.len());
+    hits.insert(position, hit);
+    hits.truncate(limit);
+}
+
+/// Whether `hit` orders strictly before `kept` within one section: score, then kind, then start.
+fn hit_beats(hit: &ScannedUnitHit, kept: &ScannedUnitHit) -> bool {
+    hit.score.total_cmp(&kept.score) == std::cmp::Ordering::Greater
+        || (hit.score == kept.score
+            && candidate_kind_order(hit.kind) < candidate_kind_order(kept.kind))
+        || (hit.score == kept.score
+            && candidate_kind_order(hit.kind) == candidate_kind_order(kept.kind)
+            && hit.start < kept.start)
 }
 
 fn sort_scanned_hits(hits: &mut [ScannedUnitHit], section_ids: &[SectionId]) {
@@ -9374,7 +9368,6 @@ mod tests {
                             ScanOptions {
                                 cache: true,
                                 threads: 4,
-                                prune: true,
                             },
                         )
                         .await
@@ -9387,6 +9380,10 @@ mod tests {
                     assert_eq!(
                         fast.1, plain.1,
                         "units for {query:?} {mode:?} limit {limit}"
+                    );
+                    assert_eq!(
+                        fast.2, plain.2,
+                        "matches for {query:?} {mode:?} limit {limit}"
                     );
                 }
             }

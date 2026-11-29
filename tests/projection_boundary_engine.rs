@@ -9,8 +9,7 @@
 //!
 //! Hosted-only: requires the pinned layout Python (READING_MCP_PDF_LAYOUT_PYTHON).
 
-#[path = "support/keyed_index.rs"]
-mod keyed_index;
+use super::keyed_index;
 use keyed_index::KeyedTextUnitIndex;
 
 use reading_mcp::application::cite_reading::CiteReadingUseCase;

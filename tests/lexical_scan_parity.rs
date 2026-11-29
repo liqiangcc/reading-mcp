@@ -116,18 +116,41 @@ async fn assert_parity(document: &Document) {
                 "caller-unit hits differ for query {query:?} at limit {limit} on {}",
                 document.id.0
             );
-            assert_ordered(&scanned_hits);
+            assert_ordered(&scanned_hits.hits);
         }
     }
 }
 
 fn assert_ordered(hits: &[LexicalSearchHit]) {
+    // Diversity interleaving lifts a section's second hit above another section's best, so the
+    // page is not score-sorted overall; within one section the hits must still descend.
     for pair in hits.windows(2) {
+        if pair[0].section_id == pair[1].section_id {
+            assert!(
+                pair[0].score >= pair[1].score,
+                "a section's hits must be ordered by score: {:?} then {:?}",
+                pair[0].score,
+                pair[1].score
+            );
+        }
+    }
+    // The best hit per section comes first: no hit may stand before a better hit of its own
+    // section, and a section may not contribute two hits before another matching section's first.
+    let mut first_positions: std::collections::HashMap<&reading_mcp::domain::SectionId, usize> =
+        std::collections::HashMap::new();
+    for (position, hit) in hits.iter().enumerate() {
+        first_positions.entry(&hit.section_id).or_insert(position);
+    }
+    let worst_first = first_positions.values().max().copied().unwrap_or(0);
+    for (position, hit) in hits.iter().enumerate() {
+        let rank_in_section = hits[..position]
+            .iter()
+            .filter(|earlier| earlier.section_id == hit.section_id)
+            .count();
         assert!(
-            pair[0].score >= pair[1].score,
-            "hits must be ordered by score: {:?} then {:?}",
-            pair[0].score,
-            pair[1].score
+            rank_in_section == 0 || position > worst_first,
+            "hit {position} of {} is a round-2 hit standing inside round 1",
+            hit.section_id.0
         );
     }
 }

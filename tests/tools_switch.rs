@@ -1,8 +1,7 @@
 //! `READING_MCP_TOOLS` accepts only the v2 tool set: unset and `v2` serve the seven tools;
 //! `v1`, `both` and any other value refuse to start, on both binaries, before serving.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use std::process::Stdio;
 

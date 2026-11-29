@@ -16,8 +16,7 @@
 //! rejection as data (`ApplicationError::SourceViewLimitExceeded`), so the test asserts
 //! `too_large` and a hint naming the page, the decoded size and the limit.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use rmcp::ServiceExt;
 use rmcp::transport::TokioChildProcess;

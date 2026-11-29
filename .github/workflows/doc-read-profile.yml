@@ -186,7 +186,7 @@ jobs:
             fi
             READING_MCP_LIGHT_COST_DOCUMENT="$doc" \
             READING_MCP_LIGHT_COST_LABEL="$label" \
-              cargo test --release --locked --test document_light_cost -- --ignored --nocapture \
+              cargo test --release --locked --test it -- "document_light_cost::" --ignored --nocapture \
               2>&1 | tee "light/$label.log" \
               || echo "::warning::light cost test failed: $label"
           }

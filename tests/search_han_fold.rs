@@ -60,6 +60,7 @@ async fn hits(index: &dyn SearchIndex, document: &Document, query: &str) -> Vec<
         .search_lexical(&document.id, query, 50)
         .await
         .unwrap_or_else(|error| panic!("search {query:?}: {error}"))
+        .hits
 }
 
 fn snippets(hits: &[LexicalSearchHit]) -> Vec<&str> {

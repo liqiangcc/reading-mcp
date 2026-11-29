@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use super::keyed_index;
 use async_trait::async_trait;
+use keyed_index::KeyedTextUnitIndex;
 use reading_mcp::application::get_text_units::RequestedTextUnitKind;
 use reading_mcp::application::open_document::OpenDocumentUseCase;
 use reading_mcp::application::open_reading::{OpenReadingCommand, OpenReadingUseCase};
@@ -28,9 +30,6 @@ use reading_mcp::domain::{
     ContentHash, Document, DocumentId, DocumentSource, Location, MediaType, NormalizedDocumentHash,
     Section, SectionId,
 };
-#[path = "support/keyed_index.rs"]
-mod keyed_index;
-use keyed_index::KeyedTextUnitIndex;
 
 use reading_mcp::infrastructure::{
     InMemoryDocumentRepository, InMemorySearchIndex, NoopSearchIndex,

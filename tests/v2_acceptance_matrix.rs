@@ -5,8 +5,7 @@
 //! The v1 test pinned the search hit's `section://` id; the v2 equivalent is the hit's sentence
 //! handle, whose section is named in `search.sections` and which `read` opens at the match.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use std::path::Path;
 

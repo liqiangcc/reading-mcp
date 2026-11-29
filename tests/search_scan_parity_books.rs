@@ -148,8 +148,8 @@ async fn the_fast_scan_matches_the_plain_scan_on_real_books() {
                 }
                 println!(
                     "| {label} | {query} | {limit} | {} | {} | {} |",
-                    plain.len(),
-                    fast.len(),
+                    plain.hits.len(),
+                    fast.hits.len(),
                     if mismatch { "yes" } else { "no" }
                 );
             }

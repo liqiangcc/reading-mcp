@@ -4,8 +4,7 @@
 //! item 1: no v2 tool returns structural relations, so this test does not ask for them. The
 //! paragraph container is still reachable through the paragraph handle that `read` accepts.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use serde_json::json;
 

@@ -225,6 +225,19 @@ pub struct LexicalSearchHit {
     pub tokenizer_version: String,
 }
 
+/// The hits of one lexical search plus the count of matching units.
+///
+/// `hits` holds at most the requested `limit` hits, ordered for a reader: the best hit per section
+/// first, then the second hits, so a page covers up to `limit` sections instead of one section's
+/// whole match list. `total` counts every unit the query matches — a sentence, a paragraph no
+/// sentence belongs to, or a section title — whether or not it made the page, so a caller can tell
+/// a word occurring twice from one occurring a thousand times.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LexicalScanResult {
+    pub hits: Vec<LexicalSearchHit>,
+    pub total: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ParsedCacheKey {
     pub final_source: DocumentSource,
@@ -1519,7 +1532,7 @@ pub trait SearchIndex: Send + Sync {
         _document_id: &DocumentId,
         _query: &str,
         _limit: usize,
-    ) -> Result<Vec<LexicalSearchHit>, ApplicationError> {
+    ) -> Result<LexicalScanResult, ApplicationError> {
         Err(ApplicationError::IndexFailed(
             "search adapter does not implement canonical lexical candidates".into(),
         ))
@@ -1535,7 +1548,7 @@ pub trait SearchIndex: Send + Sync {
         _normalized_document_hash: &NormalizedDocumentHash,
         query: &str,
         limit: usize,
-    ) -> Result<Vec<LexicalSearchHit>, ApplicationError> {
+    ) -> Result<LexicalScanResult, ApplicationError> {
         self.search_lexical(&document.id, query, limit).await
     }
 }

@@ -615,6 +615,180 @@ async fn search_finds_list_quote_and_code_paragraphs_and_a_title_section() {
     client.cancel().await.expect("client should close cleanly");
 }
 
+/// Thirty sentences mentioning `zephyr`, spread over three sections; no title mentions it, so
+/// `total` counts exactly the thirty sentence matches.
+fn markdown_zephyr_book() -> String {
+    let mut book = String::from("# Field Notes\n\nA plain introduction.\n\n");
+    for (section, name) in [(1, "Aurora"), (2, "Basalt"), (3, "Cinder")] {
+        book.push_str(&format!("## {name}\n\n"));
+        for sentence in 1..=10 {
+            book.push_str(&format!(
+                "Section {section} sentence {sentence} mentions zephyr plainly. "
+            ));
+        }
+        book.push_str("\n\n");
+    }
+    book
+}
+
+/// The `.s<N>` section part of a hit handle.
+fn hit_section(handle: &str) -> &str {
+    handle
+        .split('.')
+        .nth(1)
+        .expect("a hit handle names a section")
+}
+
+#[tokio::test]
+async fn search_total_counts_matches_and_hits_spread_across_sections() {
+    let directory = tempfile::tempdir().expect("temporary directory should be created");
+    let path = directory.path().join("zephyr.md");
+    tokio::fs::write(&path, markdown_zephyr_book())
+        .await
+        .expect("fixture should be written");
+    let client = start_client(directory.path(), &directory.path().join("state")).await;
+    let doc = v2_open(&client, &path).await["doc"]
+        .as_str()
+        .expect("doc handle")
+        .to_owned();
+
+    let found = payload(
+        &call(
+            &client,
+            "search",
+            json!({ "doc": doc, "query": "zephyr", "limit": 10 }),
+        )
+        .await,
+    );
+    assert_eq!(
+        found["total"], 30,
+        "total counts every match, not the page size: {found}"
+    );
+    let hits = found["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 10, "the page is full: {found}");
+    let sections: std::collections::HashSet<&str> = hits
+        .iter()
+        .map(|hit| hit_section(hit[0].as_str().expect("handle")))
+        .collect();
+    assert_eq!(
+        sections.len(),
+        3,
+        "page 1 spans all 3 sections, not one section's whole match list: {found}"
+    );
+    // The best hit per section comes first: the first three hits are one per section.
+    let first_round: std::collections::HashSet<&str> = hits[..3]
+        .iter()
+        .map(|hit| hit_section(hit[0].as_str().expect("handle")))
+        .collect();
+    assert_eq!(
+        first_round.len(),
+        3,
+        "each section's best hit leads the page: {found}"
+    );
+
+    client.cancel().await.expect("client should close cleanly");
+}
+
+/// Thirty Traditional sentences mentioning `數據`, spread over three sections: the fold must reach
+/// them from a Simplified query, and the true count and the section spread must cover them too.
+fn markdown_traditional_fold_book() -> String {
+    let mut book = String::from("# 田野筆記\n\n樸素的開場白。\n\n");
+    for (section, name) in [(1, "極光"), (2, "玄武岩"), (3, "燼")] {
+        book.push_str(&format!("## {name}\n\n"));
+        for sentence in 1..=10 {
+            book.push_str(&format!(
+                "第{section}節第{sentence}句提到數據的方式很直截了當。"
+            ));
+        }
+        book.push_str("\n\n");
+    }
+    book
+}
+
+#[tokio::test]
+async fn search_total_and_section_spread_cover_cross_script_matches() {
+    let directory = tempfile::tempdir().expect("temporary directory should be created");
+    let path = directory.path().join("fold.md");
+    tokio::fs::write(&path, markdown_traditional_fold_book())
+        .await
+        .expect("fixture should be written");
+    let client = start_client(directory.path(), &directory.path().join("state")).await;
+    let doc = v2_open(&client, &path).await["doc"]
+        .as_str()
+        .expect("doc handle")
+        .to_owned();
+
+    // The book is written in Traditional; the query is the Simplified spelling of the same word.
+    let found = payload(
+        &call(
+            &client,
+            "search",
+            json!({ "doc": doc, "query": "数据", "limit": 10 }),
+        )
+        .await,
+    );
+    assert_eq!(
+        found["total"], 30,
+        "the cross-script matches count in the true total: {found}"
+    );
+    let hits = found["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 10, "the page is full: {found}");
+    let sections: std::collections::HashSet<&str> = hits
+        .iter()
+        .map(|hit| hit_section(hit[0].as_str().expect("handle")))
+        .collect();
+    assert_eq!(
+        sections.len(),
+        3,
+        "the folded matches take part in the interleaving: page 1 spans all 3 sections: {found}"
+    );
+    for hit in hits {
+        assert!(
+            hit[1].as_str().expect("snippet").contains("數據"),
+            "the hit quotes the book's own script: {found}"
+        );
+    }
+
+    client.cancel().await.expect("client should close cleanly");
+}
+
+#[tokio::test]
+async fn search_a_single_section_document_still_returns_its_best_hits() {
+    let directory = tempfile::tempdir().expect("temporary directory should be created");
+    let path = directory.path().join("flat.md");
+    tokio::fs::write(
+        &path,
+        "Quill one is here. Quill two follows. Quill three ends the note. A filler sentence.\n",
+    )
+    .await
+    .expect("fixture should be written");
+    let client = start_client(directory.path(), &directory.path().join("state")).await;
+    let doc = v2_open(&client, &path).await["doc"]
+        .as_str()
+        .expect("doc handle")
+        .to_owned();
+
+    let found = payload(
+        &call(
+            &client,
+            "search",
+            json!({ "doc": doc, "query": "quill", "limit": 10 }),
+        )
+        .await,
+    );
+    assert_eq!(found["total"], 3, "three matches: {found}");
+    let hits = found["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 3, "every hit of the one section: {found}");
+    for hit in hits {
+        assert!(
+            hit[1].as_str().expect("snippet").contains("Quill"),
+            "the hit carries its match: {found}"
+        );
+    }
+
+    client.cancel().await.expect("client should close cleanly");
+}
+
 #[tokio::test]
 async fn search_errors_use_the_v2_vocabulary() {
     let directory = tempfile::tempdir().expect("temporary directory should be created");

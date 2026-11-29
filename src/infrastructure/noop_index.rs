@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use crate::application::ports::{ApplicationError, LexicalSearchHit, SearchHit, SearchIndex};
+use crate::application::ports::{ApplicationError, LexicalScanResult, SearchHit, SearchIndex};
 use crate::domain::{Document, DocumentId};
 
 #[derive(Default)]
@@ -26,7 +26,10 @@ impl SearchIndex for NoopSearchIndex {
         _document_id: &DocumentId,
         _query: &str,
         _limit: usize,
-    ) -> Result<Vec<LexicalSearchHit>, ApplicationError> {
-        Ok(vec![])
+    ) -> Result<LexicalScanResult, ApplicationError> {
+        Ok(LexicalScanResult {
+            hits: vec![],
+            total: 0,
+        })
     }
 }

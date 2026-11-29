@@ -6,8 +6,7 @@
 //! normalized-hash version the v1 response carried is asserted through `cite`, and
 //! `source_binding_version` is a v1 response field with no v2 name (§2.1 item 3).
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use lopdf::content::{Content, Operation};
 use lopdf::{Document as PdfDocument, Object, Stream, dictionary};

@@ -2,8 +2,7 @@
 //! seven tools, the exact field set, the `stale_handle` retry flag, rotation/retention, and the
 //! no-measurable-latency probe.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use std::collections::BTreeSet;
 use std::path::Path;

@@ -8,8 +8,7 @@
 //! response field with no v2 name (§2.1 item 3). The renderer-deadline test never touched a tool
 //! and is kept verbatim: it is transport-agnostic.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -308,6 +307,10 @@ async fn v2_stdio_source_view_on_root_escaping_symlink_answers_blocked_source() 
 /// the same handle renders when the limit is raised. The fixture's 9-megapixel
 /// image also trips the default `max_pixels`, so the deployment profile's
 /// 16M-pixel budget is set like the OCR tests do.
+///
+/// The render deadline is passed explicitly, at 60 s: the 9-megapixel page is
+/// seconds of PNG work on a loaded host, and this test is about the decoded-size
+/// limit, not about the default 10 s render deadline.
 #[tokio::test]
 async fn v2_stdio_source_view_reports_decoded_stream_limit_and_renders_above_it() {
     let root = tempfile::tempdir().expect("source root should be created");
@@ -328,6 +331,7 @@ async fn v2_stdio_source_view_reports_decoded_stream_limit_and_renders_above_it(
                 "READING_MCP_SOURCE_VIEW_MAX_DECODED_STREAM_BYTES",
                 stream_limit.as_str(),
             ),
+            ("READING_MCP_SOURCE_VIEW_TIMEOUT_SECS", "60"),
         ];
         let client = start_client_with_env(root.path(), &state, &env).await;
 
@@ -416,7 +420,10 @@ async fn v2_stdio_source_view_reports_embedded_image_pixel_limit_and_renders_abo
     let client = start_client_with_env(
         root.path(),
         &root.path().join("state-16mp"),
-        &[("READING_MCP_SOURCE_VIEW_MAX_PIXELS", "16000000")],
+        &[
+            ("READING_MCP_SOURCE_VIEW_MAX_PIXELS", "16000000"),
+            ("READING_MCP_SOURCE_VIEW_TIMEOUT_SECS", "60"),
+        ],
     )
     .await;
     let opened = v2_open(&client, &path).await;

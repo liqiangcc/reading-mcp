@@ -8,8 +8,7 @@
 //! `parent_id`, stream indexes, `complete`, cursors, the section window) are dropped per §2.1
 //! item 3; the v1 locators they implied are asserted through `cite`.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use serde_json::json;
 

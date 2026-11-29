@@ -908,19 +908,39 @@ fn sentence_boundary_end(
     pdf: bool,
     parity: &QuoteParity,
 ) -> Option<usize> {
-    match chars[index] {
-        '。' | '！' | '？' => Some(extend_terminal_cluster(chars, index, parity)),
+    let end = match chars[index] {
+        '。' | '！' | '？' => extend_terminal_cluster(chars, index, parity),
         '．' | '｡' if cjk_full_stop_is_terminal(chars, index) => {
-            Some(extend_terminal_cluster(chars, index, parity))
+            extend_terminal_cluster(chars, index, parity)
         }
         '!' | '?' if ascii_terminal_is_terminal(chars, index, parity) => {
-            Some(extend_terminal_cluster(chars, index, parity))
+            extend_terminal_cluster(chars, index, parity)
         }
         '.' if ascii_period_is_terminal(chars, index, pdf, parity) => {
-            Some(extend_terminal_cluster(chars, index, parity))
+            extend_terminal_cluster(chars, index, parity)
         }
-        _ => None,
+        _ => return None,
+    };
+
+    // ux1 PR 6 (a): a terminal mark that the sentence continues past with a comma is not a
+    // sentence end. A quoted title keeps its own `？`/`！`/`.`, and the comma after the closing
+    // quote still belongs to the sentence that quotes it (`…“C++ 的坑真的多吗？”，有个基本认识。`).
+    // `、` is the list separator after a quoted title (`《…？》、《…？》`), and `；`/`：` open the
+    // next clause of the same sentence. Rejecting the boundary leaves the scan running, so the
+    // sentence ends at its real terminal mark further on.
+    if comma_continues_sentence(chars, end) {
+        return None;
     }
+
+    Some(end)
+}
+
+/// The comma-like marks a sentence continues through: the CJK `，`/`、`/`；`/`：` and their ASCII
+/// forms. Whitespace between the terminal cluster and the comma is allowed - a hard-wrapped line
+/// can start with the comma.
+fn comma_continues_sentence(chars: &[char], end: usize) -> bool {
+    next_non_whitespace(chars, end)
+        .is_some_and(|ch| matches!(ch, '，' | '、' | '；' | '：' | ',' | ';'))
 }
 
 /// `．` (U+FF0E) and `｡` (U+FF61) are the fullwidth and halfwidth forms of `。`: editions of
@@ -950,6 +970,13 @@ fn ascii_terminal_is_terminal(chars: &[char], index: usize, parity: &QuoteParity
 
 fn ascii_period_is_terminal(chars: &[char], index: usize, pdf: bool, parity: &QuoteParity) -> bool {
     if chars.get(index + 1) == Some(&'.') {
+        return false;
+    }
+
+    // ux1 PR 6 (c): a Latin `.` that continues into another `.` is a path component, not a
+    // sentence end - `..`, and the `. .` an extraction spaces out (`所有的.和. .解析为相应目录`).
+    // The paragraph's own end is not reached, so the sentence still ends at a real terminal.
+    if next_non_whitespace(chars, index + 1) == Some('.') {
         return false;
     }
 
@@ -1414,12 +1441,18 @@ fn closer_continues_cluster(chars: &[char], index: usize, parity: &QuoteParity) 
 
 fn extend_terminal_cluster(chars: &[char], index: usize, parity: &QuoteParity) -> usize {
     let mut end = index + 1;
-    while end < chars.len() && is_terminal_mark(chars[end]) {
-        end += 1;
-    }
     loop {
+        let mut extended = false;
+        // ux1 PR 6 (b): the run of terminal marks after the closers belongs to the sentence that
+        // just ended, so a full stop stranded behind a closing quote is never its own unit
+        // (`请参阅“事务处理还是分析？”` | `。` is one sentence, not two).
+        while end < chars.len() && is_terminal_mark(chars[end]) {
+            end += 1;
+            extended = true;
+        }
         while end < chars.len() && closer_continues_cluster(chars, end, parity) {
             end += 1;
+            extended = true;
         }
         // A hard-wrapped line can put the closer behind the newline (`。《四書》\n”` is how
         // the owner books carry `。”`): whitespace inside a paragraph never opens a new
@@ -1430,7 +1463,9 @@ fn extend_terminal_cluster(chars: &[char], index: usize, parity: &QuoteParity) -
         }
         if probe > end && probe < chars.len() && closer_continues_cluster(chars, probe, parity) {
             end = probe + 1;
-        } else {
+            extended = true;
+        }
+        if !extended {
             break;
         }
     }
@@ -3424,6 +3459,114 @@ mod tests {
             let mut document = document(vec![section("s", None, text, Vec::new())]);
             document.media_type = MediaType(media.into());
             assert_eq!(pdf6g_sentences(&document), vec![vec![text]], "{media}");
+        }
+    }
+
+    /// ux1 PR 6 (a): a terminal mark before a comma does not end the sentence. A quoted title
+    /// keeps its own `？`/`！`, and the comma after the closing quote still belongs to the
+    /// sentence that quotes it - the comma opens the next clause of the same sentence.
+    #[test]
+    fn a_terminal_mark_before_a_comma_does_not_end_the_sentence() {
+        for (text, expected) in [
+            (
+                "你可以先看看那篇“Alpha 和 Beta？”，有个基本认识。",
+                vec!["你可以先看看那篇“Alpha 和 Beta？”，有个基本认识。"],
+            ),
+            // `、` separates two quoted titles inside one list.
+            (
+                "《甲问？》、《乙答！》两篇都在这里。",
+                vec!["《甲问？》、《乙答！》", "两篇都在这里。"],
+            ),
+            // `；` opens the next clause of the same sentence.
+            (
+                "他问“这样可以吗？”；随后又摇了摇头。",
+                vec!["他问“这样可以吗？”；随后又摇了摇头。"],
+            ),
+            // `：` introduces what the sentence goes on to say.
+            (
+                "（参见“Alpha 还是 Beta？”）：这一条已经过时。",
+                vec!["（参见“Alpha 还是 Beta？”）：这一条已经过时。"],
+            ),
+        ] {
+            let document = document(vec![section("s", None, text, Vec::new())]);
+            assert_eq!(pdf6g_sentences(&document), vec![expected], "{text}");
+        }
+    }
+
+    /// ux1 PR 6 (b): a run of terminal marks after the closers belongs to the sentence that
+    /// just ended, so a full stop stranded behind a closing quote is never a unit of its own.
+    #[test]
+    fn a_terminal_mark_after_a_closer_belongs_to_the_sentence_that_ended() {
+        for (text, expected) in [
+            (
+                "请参阅“Alpha 还是 Beta？”。",
+                vec!["请参阅“Alpha 还是 Beta？”。"],
+            ),
+            ("他低声说：“就这样。”。", vec!["他低声说：“就这样。”。"]),
+            // The closers and the stranded mark both stay, and the next sentence still starts.
+            (
+                "（参见上文。）。下一句在这里。",
+                vec!["（参见上文。）。", "下一句在这里。"],
+            ),
+        ] {
+            let document = document(vec![section("s", None, text, Vec::new())]);
+            assert_eq!(pdf6g_sentences(&document), vec![expected], "{text}");
+        }
+    }
+
+    /// ux1 PR 6 (c): a Latin `.` that continues into another `.` is a path component, not a
+    /// sentence end - `..`, and the `. .` an extraction spaces out.
+    #[test]
+    fn a_latin_period_inside_a_path_does_not_end_the_sentence() {
+        let text = "该函数会把.和. .解析为相应目录。";
+        let document = document(vec![section("s", None, text, Vec::new())]);
+        assert_eq!(pdf6g_sentences(&document), vec![vec![text]]);
+    }
+
+    /// ux1 PR 6, the negative case: none of the three rules invents a merge. A quoted question
+    /// followed by narration still ends its sentence, a full stop behind a closing quote still
+    /// ends it when prose follows, and a real sentence end still splits.
+    #[test]
+    fn the_new_terminal_rules_never_merge_a_real_sentence_end() {
+        for (text, expected) in [
+            (
+                "他问：“这样可以吗？”随后摇了摇头。",
+                vec!["他问：“这样可以吗？”", "随后摇了摇头。"],
+            ),
+            ("他说“好。”她说“不。”", vec!["他说“好。”", "她说“不。”"]),
+            (
+                "Alpha ended. Beta began.",
+                vec!["Alpha ended.", "Beta began."],
+            ),
+        ] {
+            let document = document(vec![section("s", None, text, Vec::new())]);
+            assert_eq!(pdf6g_sentences(&document), vec![expected], "{text}");
+        }
+    }
+
+    /// The three rules are format-independent: the same bytes segment the same way under the
+    /// EPUB, Markdown and PDF prose rules, because they live in the shared splitter.
+    #[test]
+    fn the_terminal_rules_apply_in_every_format() {
+        for (text, expected) in [
+            (
+                "你可以先看看那篇“Alpha 和 Beta？”，有个基本认识。",
+                vec!["你可以先看看那篇“Alpha 和 Beta？”，有个基本认识。"],
+            ),
+            (
+                "请参阅“Alpha 还是 Beta？”。",
+                vec!["请参阅“Alpha 还是 Beta？”。"],
+            ),
+        ] {
+            for media in ["application/epub+zip", "text/markdown", "application/pdf"] {
+                let mut document = document(vec![section("s", None, text, Vec::new())]);
+                document.media_type = MediaType(media.into());
+                assert_eq!(
+                    pdf6g_sentences(&document),
+                    vec![expected.clone()],
+                    "{media}: {text}"
+                );
+            }
         }
     }
 

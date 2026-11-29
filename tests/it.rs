@@ -367,6 +367,9 @@ mod v2_phase8_http_reading_lifecycle;
 #[path = "v2_precise_read.rs"]
 mod v2_precise_read;
 
+#[path = "v2_read_empty_section.rs"]
+mod v2_read_empty_section;
+
 #[path = "v2_read_continuation_mcp.rs"]
 mod v2_read_continuation_mcp;
 

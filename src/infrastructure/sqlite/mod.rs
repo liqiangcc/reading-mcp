@@ -2,21 +2,17 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use flate2::Compression;
-use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::lexical::{
-    LexicalQuery, ParagraphPrefilters, candidate_kind_order, lowercase_fast,
+    LexicalQuery, ParagraphPrefilters, candidate_kind_order, fold_lower, fold_lower_offsets,
     score_lowered_with_phrase,
 };
 use super::observability::{
@@ -57,8 +53,15 @@ use crate::domain::{
     paragraph_text_unit_id, sentence_text_unit_id,
 };
 
+mod schema;
 mod section_row_store;
+mod section_text;
 
+use schema::{
+    drop_legacy_lexical_search_tables, drop_section_layout_of_another_shape,
+    ensure_body_order_error_column, ensure_body_order_rows_shape, ensure_handle_identity_columns,
+    ensure_normalized_document_hash_column, ensure_section_rows_shape, has_table,
+};
 use section_row_store::{
     BODY_ORDER_LEN_FROM_HEADER_SQL, body_order_window_from_document, document_has_section_rows,
     load_body_order_at, load_body_order_len, load_body_order_position, load_body_order_window,
@@ -66,6 +69,12 @@ use section_row_store::{
     load_section_row_by_key, load_section_rows_in_range, load_section_tree, section_row_hash,
     section_row_usize, store_section_rows, stored_or_computed_body_order,
     stored_or_computed_body_order_keys,
+};
+use section_text::{
+    DOCUMENT_META_STORE, DOCUMENT_META_STORE_V1, SECTION_TEXT_CONTENT_STORE,
+    SECTION_TEXT_ENCODING_ZLIB, SECTION_TEXT_ZLIB_EXPANSION_ESTIMATE, decode_metadata_value,
+    decode_text_chunk, encode_metadata_value, encode_text_chunk, section_char_lens,
+    section_text_is_stored, split_metadata, unknown_metadata_store,
 };
 
 /// How many MiB of section text the scan text cache keeps by default.
@@ -109,34 +118,57 @@ fn scan_thread_count() -> usize {
 struct ScanSectionText {
     text: Arc<str>,
     lowered: LoweredSectionText,
+    /// Whether `lowered` keeps `text`'s byte offsets, so a slice of the text can be answered by the
+    /// same slice of `lowered` instead of folding it again.
+    aligned: bool,
 }
 
 enum LoweredSectionText {
-    /// `lowercase_fast` borrowed the text: it lowercases to itself, so every slice of it does too.
+    /// `fold_lower` borrowed the text: it folds and lowercases to itself, so every slice does too.
     Borrowed,
-    /// The lowercase copy, kept because lowercasing changes the text.
+    /// The folded, lowercased copy, kept because folding or lowercasing changes the text.
     Owned(Arc<str>),
 }
 
 impl ScanSectionText {
     fn new(text: String) -> Self {
-        let lowered = match lowercase_fast(&text) {
+        let (lowered, aligned) = fold_lower_offsets(&text);
+        let lowered = match lowered {
             Cow::Borrowed(_) => LoweredSectionText::Borrowed,
             Cow::Owned(lowered) => LoweredSectionText::Owned(Arc::from(lowered)),
         };
         Self {
             text: Arc::from(text),
             lowered,
+            aligned,
+        }
+    }
+
+    /// The folded, lowercased form of one unit slice of this section.
+    fn lowered_slice<'a>(&'a self, slice: &'a str) -> Cow<'a, str> {
+        match &self.lowered {
+            // The whole section folds to itself, so every slice of it does too.
+            LoweredSectionText::Borrowed => Cow::Borrowed(slice),
+            LoweredSectionText::Owned(lowered) => {
+                if self.aligned {
+                    // The slice always comes from `self.text`, so the pointer difference is its byte
+                    // offset; a slice from anywhere else falls through to the fold below.
+                    let offset =
+                        (slice.as_ptr() as usize).wrapping_sub(self.text.as_ptr() as usize);
+                    if let Some(slice_lowered) = lowered
+                        .get(offset..)
+                        .and_then(|rest| rest.get(..slice.len()))
+                    {
+                        return Cow::Borrowed(slice_lowered);
+                    }
+                }
+                fold_lower(slice)
+            }
         }
     }
 
     fn text(&self) -> &str {
         &self.text
-    }
-
-    /// Whether the whole section lowercases to itself, so every slice of it does too.
-    fn lowered_is_borrowed(&self) -> bool {
-        matches!(self.lowered, LoweredSectionText::Borrowed)
     }
 
     fn lowered(&self) -> &str {
@@ -1998,420 +2030,16 @@ fn load_one_section_char_len(
     }
 }
 
-/// The `content_store` value of a `document_json` row that keeps no section text inline: every
-/// section's text is in `section_text_v3` for the same document version.
-const SECTION_TEXT_CONTENT_STORE: &str = "section_text_v3";
-
 /// The `section_tree_store` value of a `document_json` row that keeps no section tree inline:
 /// `root_sections` is empty and every section, its parent link and its DFS key are in
 /// `document_sections_v1`.
 const SECTION_TREE_STORE: &str = "document_sections_v1";
-
-/// The `encoding` of a `section_text_v3` chunk that is the raw UTF-8 bytes of the chunk.
-const SECTION_TEXT_ENCODING_RAW: i64 = 0;
-
-/// The `encoding` of a `section_text_v3` chunk that is the UTF-8 bytes of the chunk compressed in
-/// zlib format (RFC 1950), which `zlib.decompress` of Python reads.
-const SECTION_TEXT_ENCODING_ZLIB: i64 = 1;
-
-/// The zlib level a section text chunk is compressed at: the fastest level whose output stays within
-/// 15% of the best level on 宋史 and en-novel. Measured in CI; see the level table in the DISK-1 PR.
-const SECTION_TEXT_ZLIB_LEVEL: u32 = 6;
-
-/// A chunk is stored raw unless zlib makes it at least this many percent smaller, so text that does
-/// not compress never grows on disk.
-const SECTION_TEXT_MIN_SAVING_PERCENT: usize = 5;
-
-/// How much larger a compressed chunk is assumed to be once decompressed, for the scan warm's byte
-/// budget: a zlib chunk of natural-language text holds about three times its stored size. The budget
-/// only decides whether a warm starts, and the scan text store enforces the exact cap on every
-/// insert, so an estimate is enough here and no chunk is decompressed just to be measured.
-const SECTION_TEXT_ZLIB_EXPANSION_ESTIMATE: usize = 3;
-
-/// The `metadata_store` value of a `document_json` row that keeps its heavy metadata entries in
-/// `document_meta_v2`, compressed. A row without the key keeps every entry inline, which is what
-/// every row written before the split and a row whose entries are all light write.
-const DOCUMENT_META_STORE: &str = "document_meta_v2";
-
-/// The `metadata_store` value #205-#209 wrote: heavy entries in `document_meta_v1`, uncompressed.
-/// Rows of that shape are still read, and a save replaces them.
-const DOCUMENT_META_STORE_V1: &str = "document_meta_v1";
-
-/// The `encoding` of a `document_meta_v2` value that is the raw UTF-8 bytes of the entry.
-const DOCUMENT_META_ENCODING_RAW: &str = "raw";
-
-/// The `encoding` of a `document_meta_v2` value that is the UTF-8 bytes of the entry compressed in
-/// zlib format (RFC 1950), which `zlib.decompress` of Python reads.
-const DOCUMENT_META_ENCODING_ZLIB: &str = "zlib";
-
-/// The zlib level a heavy entry is compressed at: the fastest level whose output stays within 10%
-/// of the best level on 宋史's `normalized_block_map` (19.1 MB raw). Measured in CI; see the level
-/// table in the R1c-2 PR.
-const DOCUMENT_META_ZLIB_LEVEL: u32 = 6;
-
-/// A metadata value longer than this many bytes goes to `document_meta_v2` instead of
-/// `document_json`. The large maps of a book (`normalized_block_map`, `epub_structure_map`,
-/// `original_source_binding_map`) are megabytes; the small ones that a reader looks at per call
-/// (`content_encoding`, `parser`, page counts) are well under a kilobyte.
-const METADATA_HEAVY_BYTES: usize = 1024;
-
-/// The chunk size the metadata compressor is fed in: one stream, no whole-value copy.
-const METADATA_COMPRESS_CHUNK_BYTES: usize = 1024 * 1024;
-
-/// The error an unknown `metadata_store` value is: the row needs an explicit source reopen, like
-/// every other stale row.
-fn unknown_metadata_store(store: &str) -> ApplicationError {
-    ApplicationError::StaleDocument(format!(
-        "persisted document keeps its metadata in unknown store {store}; explicit source reopen required"
-    ))
-}
 
 /// The error an unknown `section_tree_store` value is: the row needs an explicit source reopen.
 fn unknown_section_tree_store(store: &str) -> ApplicationError {
     ApplicationError::StaleDocument(format!(
         "persisted document keeps its section tree in unknown store {store}; explicit source reopen required"
     ))
-}
-
-/// Splits a document's metadata into the entries that stay inline in `document_json` and the heavy
-/// ones that `document_meta_v2` holds.
-///
-/// The heavy entries are borrowed, not cloned: their values are the largest facts a document has
-/// (the 19 MB normalized block map of 宋史), they are only ever streamed into the compressor, and a
-/// clone of them is a second copy that lives as long as the save does — 3.7 MiB of en-novel's
-/// 18.3 MiB heap peak in MEM-2a. The borrow ends with `save_shared`'s call, so nothing outlives the
-/// document the caller handed in.
-fn split_metadata(
-    metadata: &BTreeMap<String, String>,
-) -> (BTreeMap<String, String>, Vec<(&str, &str)>) {
-    let mut light = BTreeMap::new();
-    let mut heavy = Vec::new();
-    for (key, value) in metadata {
-        if value.len() > METADATA_HEAVY_BYTES {
-            heavy.push((key.as_str(), value.as_str()));
-        } else {
-            light.insert(key.clone(), value.clone());
-        }
-    }
-    (light, heavy)
-}
-
-/// The `(encoding, value)` a heavy metadata entry is stored as: the UTF-8 bytes of the entry
-/// compressed in zlib format. The encoder streams the value in [`METADATA_COMPRESS_CHUNK_BYTES`]
-/// chunks into one stream, so compressing a multi-megabyte map does not allocate a second copy of
-/// it.
-fn encode_metadata_value(value: &str) -> Result<(&'static str, Vec<u8>), ApplicationError> {
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(DOCUMENT_META_ZLIB_LEVEL));
-    for chunk in value.as_bytes().chunks(METADATA_COMPRESS_CHUNK_BYTES) {
-        encoder.write_all(chunk).map_err(|error| {
-            ApplicationError::RepositoryFailed(format!("metadata compression failed: {error}"))
-        })?;
-    }
-    let blob = encoder.finish().map_err(|error| {
-        ApplicationError::RepositoryFailed(format!("metadata compression failed: {error}"))
-    })?;
-    Ok((DOCUMENT_META_ENCODING_ZLIB, blob))
-}
-
-/// The exact UTF-8 string of one stored metadata value, decompressed when `encoding` says so. A
-/// blob that is not valid zlib data, or does not decode to UTF-8, is a corrupt row: an error that
-/// names it, never a panic.
-fn decode_metadata_value(
-    document_id: &DocumentId,
-    key: &str,
-    encoding: &str,
-    blob: &[u8],
-) -> Result<String, ApplicationError> {
-    let bytes = match encoding {
-        DOCUMENT_META_ENCODING_RAW => blob.to_vec(),
-        DOCUMENT_META_ENCODING_ZLIB => {
-            let mut bytes = Vec::new();
-            ZlibDecoder::new(blob)
-                .read_to_end(&mut bytes)
-                .map_err(|error| corrupt_metadata_entry(document_id, key, &error.to_string()))?;
-            bytes
-        }
-        encoding => {
-            return Err(corrupt_metadata_entry(
-                document_id,
-                key,
-                &format!("unknown encoding {encoding}"),
-            ));
-        }
-    };
-    String::from_utf8(bytes)
-        .map_err(|error| corrupt_metadata_entry(document_id, key, &error.to_string()))
-}
-
-/// The error of a metadata blob that cannot be decoded: the row needs a reopen, but the message
-/// says what is broken first.
-fn corrupt_metadata_entry(document_id: &DocumentId, key: &str, reason: &str) -> ApplicationError {
-    ApplicationError::RepositoryFailed(format!(
-        "stored metadata entry {key} of document {} cannot be decoded: {reason}",
-        document_id.0
-    ))
-}
-
-/// The `(encoding, data)` a section text chunk is stored as: the UTF-8 bytes of the chunk compressed
-/// in zlib format, or the raw bytes when compression does not make the chunk at least
-/// [`SECTION_TEXT_MIN_SAVING_PERCENT`] smaller. One chunk is compressed at a time, so a document's
-/// text is never copied in full.
-fn encode_text_chunk(text: &str) -> Result<(i64, Vec<u8>), ApplicationError> {
-    let raw = text.as_bytes();
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(SECTION_TEXT_ZLIB_LEVEL));
-    encoder
-        .write_all(raw)
-        .map_err(|error| text_chunk_error(&format!("compression failed: {error}")))?;
-    let blob = encoder
-        .finish()
-        .map_err(|error| text_chunk_error(&format!("compression failed: {error}")))?;
-    if blob.len() * 100 <= raw.len() * (100 - SECTION_TEXT_MIN_SAVING_PERCENT) {
-        Ok((SECTION_TEXT_ENCODING_ZLIB, blob))
-    } else {
-        Ok((SECTION_TEXT_ENCODING_RAW, raw.to_vec()))
-    }
-}
-
-/// The exact UTF-8 string of one stored section text chunk, decompressed when `encoding` says so. A
-/// blob that is not valid zlib data, or does not decode to UTF-8, is a corrupt row: an error that
-/// names it, never a panic.
-fn decode_text_chunk(encoding: i64, data: &[u8]) -> Result<String, ApplicationError> {
-    let bytes = match encoding {
-        SECTION_TEXT_ENCODING_RAW => Cow::Borrowed(data),
-        SECTION_TEXT_ENCODING_ZLIB => {
-            let mut bytes = Vec::new();
-            ZlibDecoder::new(data)
-                .read_to_end(&mut bytes)
-                .map_err(|error| text_chunk_error(&format!("decompression failed: {error}")))?;
-            Cow::Owned(bytes)
-        }
-        encoding => {
-            return Err(text_chunk_error(&format!("unknown encoding {encoding}")));
-        }
-    };
-    String::from_utf8(bytes.into_owned())
-        .map_err(|error| text_chunk_error(&format!("not UTF-8: {error}")))
-}
-
-/// The error of a section text chunk that cannot be encoded or decoded. It carries no document or
-/// section id: the caller adds the context its own error style names.
-fn text_chunk_error(reason: &str) -> ApplicationError {
-    ApplicationError::RepositoryFailed(format!(
-        "stored section text chunk cannot be read: {reason}"
-    ))
-}
-
-/// Whether `document`'s section text is stored in `section_text_v3` for exactly this document
-/// version, so that `document_json` may leave it out: the unit row names this document and hash for
-/// the current `TEXT_SEGMENTATION_VERSION`, and `section_layout_v2` holds exactly one row per
-/// section, in depth-first document order, whose `char_len` is that section's char count.
-fn section_text_is_stored(
-    connection: &Connection,
-    document: &Document,
-    normalized_document_hash: &NormalizedDocumentHash,
-) -> Result<bool, ApplicationError> {
-    if !has_table(connection, "text_unit_documents_v2")?
-        || !has_table(connection, "section_layout_v2")?
-    {
-        return Ok(false);
-    }
-    let stored = connection
-        .query_row(
-            "SELECT doc_key, normalized_document_hash, segmentation_version
-               FROM text_unit_documents_v2
-              WHERE document_id = ?1",
-            params![&document.id.0],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(repository_error)?;
-    let Some((doc_key, stored_hash, segmentation_version)) = stored else {
-        return Ok(false);
-    };
-    if stored_hash != normalized_document_hash.as_ref()
-        || segmentation_version != TEXT_SEGMENTATION_VERSION
-    {
-        return Ok(false);
-    }
-    let mut ordered_sections = Vec::new();
-    collect_sections(&document.root_sections, &mut ordered_sections);
-    let char_lens = section_char_lens(connection, doc_key)?;
-    if char_lens.len() != ordered_sections.len() {
-        return Ok(false);
-    }
-    for (section, char_len) in ordered_sections.iter().zip(char_lens) {
-        if usize::try_from(char_len).ok() != Some(section.normalized_text_len()) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Whether this database has `table`. A repository opened on its own never creates the text-unit
-/// tables, so their absence means the section text is not stored.
-fn has_table(connection: &Connection, table: &str) -> Result<bool, ApplicationError> {
-    connection
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            params![table],
-            |_| Ok(()),
-        )
-        .optional()
-        .map(|found| found.is_some())
-        .map_err(repository_error)
-}
-
-/// The `char_len` of one document's `section_layout_v2` rows, in `section_key` order.
-fn section_char_lens(connection: &Connection, doc_key: i64) -> Result<Vec<i64>, ApplicationError> {
-    let mut statement = connection
-        .prepare("SELECT char_len FROM section_layout_v2 WHERE doc_key = ?1 ORDER BY section_key")
-        .map_err(repository_error)?;
-    let rows = statement
-        .query_map(params![doc_key], |row| row.get::<_, i64>(0))
-        .map_err(repository_error)?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(repository_error)
-}
-
-fn ensure_normalized_document_hash_column(connection: &Connection) -> Result<(), ApplicationError> {
-    let has_column = {
-        let mut statement = connection
-            .prepare("PRAGMA table_info(documents)")
-            .map_err(repository_error)?;
-        let columns = statement
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(repository_error)?;
-        let mut has_column = false;
-        for column in columns {
-            if column.map_err(repository_error)? == "normalized_document_hash" {
-                has_column = true;
-            }
-        }
-        has_column
-    };
-    if !has_column {
-        connection
-            .execute_batch("ALTER TABLE documents ADD COLUMN normalized_document_hash TEXT")
-            .map_err(repository_error)?;
-    }
-    Ok(())
-}
-
-/// Recreates `document_body_order_rows_v1` as a `WITHOUT ROWID` table when it still has the old
-/// rowid shape.
-///
-/// The primary key `(document_id, ord)` carries `section_key`, and the `(document_id, section_key)`
-/// index carries the primary key, so `body_order_at` and `body_order_position` are both answered
-/// from an index without a table lookup. The old rowid table needed a table page per point query.
-/// Dropping it is a one-time shape migration; the store-version bump re-ingests every book into the
-/// new shape, so no row is lost.
-fn ensure_body_order_rows_shape(connection: &Connection) -> Result<(), ApplicationError> {
-    let sql = connection
-        .query_row(
-            "SELECT sql FROM sqlite_master
-              WHERE type = 'table' AND name = 'document_body_order_rows_v1'",
-            [],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .map_err(repository_error)?
-        .flatten();
-    if sql.is_some_and(|sql| !sql.to_ascii_uppercase().contains("WITHOUT ROWID")) {
-        connection
-            .execute_batch(
-                "DROP TABLE document_body_order_rows_v1;
-                 CREATE TABLE document_body_order_rows_v1 (
-                    document_id TEXT NOT NULL,
-                    ord INTEGER NOT NULL,
-                    section_key INTEGER NOT NULL,
-                    PRIMARY KEY(document_id, ord)
-                 ) WITHOUT ROWID;
-                 CREATE UNIQUE INDEX IF NOT EXISTS idx_document_body_order_rows_v1_key
-                    ON document_body_order_rows_v1(document_id, section_key);",
-            )
-            .map_err(repository_error)?;
-    }
-    Ok(())
-}
-
-/// Drops and recreates a `document_sections_v1` written before the compact location (SEC-3c): the
-/// old shape has no `doc_hash` column and its `location_json` is the old verbatim JSON text. The
-/// store-version bump makes every document re-ingest once, so no row of the old shape is read; the
-/// header that remains makes a stale document an explicit `StaleDocument`, never an empty book.
-fn ensure_section_rows_shape(connection: &Connection) -> Result<(), ApplicationError> {
-    let has_doc_hash = {
-        let mut statement = connection
-            .prepare("PRAGMA table_info(document_sections_v1)")
-            .map_err(repository_error)?;
-        let columns = statement
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(repository_error)?;
-        let mut has_doc_hash = false;
-        for column in columns {
-            if column.map_err(repository_error)? == "doc_hash" {
-                has_doc_hash = true;
-            }
-        }
-        has_doc_hash
-    };
-    if !has_doc_hash {
-        connection
-            .execute_batch(
-                "DROP TABLE IF EXISTS document_sections_v1;
-                 CREATE TABLE document_sections_v1 (
-                    document_id TEXT NOT NULL,
-                    section_key INTEGER NOT NULL,
-                    section_id TEXT NOT NULL,
-                    parent_key INTEGER,
-                    level INTEGER NOT NULL,
-                    title TEXT NOT NULL,
-                    location_json BLOB NOT NULL,
-                    subtree_end_key INTEGER NOT NULL,
-                    id_hash INTEGER NOT NULL,
-                    doc_hash INTEGER NOT NULL,
-                    UNIQUE(document_id, section_key)
-                 );
-                 CREATE INDEX IF NOT EXISTS idx_document_sections_v1_id
-                    ON document_sections_v1(doc_hash, id_hash);
-                 CREATE INDEX IF NOT EXISTS idx_document_sections_v1_parent
-                    ON document_sections_v1(doc_hash, parent_key, section_key);",
-            )
-            .map_err(repository_error)?;
-    }
-    Ok(())
-}
-
-/// Adds the nullable `body_order_error` column to a `document_header_v1` written before the body
-/// order stopped living in its own table. The header row is where a failed body order is kept now:
-/// one string next to the section rows it failed to order, read with the header's one row.
-fn ensure_body_order_error_column(connection: &Connection) -> Result<(), ApplicationError> {
-    let has_column = {
-        let mut statement = connection
-            .prepare("PRAGMA table_info(document_header_v1)")
-            .map_err(repository_error)?;
-        let columns = statement
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(repository_error)?;
-        let mut has_column = false;
-        for column in columns {
-            if column.map_err(repository_error)? == "body_order_error" {
-                has_column = true;
-            }
-        }
-        has_column
-    };
-    if !has_column {
-        connection
-            .execute_batch("ALTER TABLE document_header_v1 ADD COLUMN body_order_error TEXT")
-            .map_err(repository_error)?;
-    }
-    Ok(())
 }
 
 /// How many stale open results and unreachable documents one startup sweep removes.
@@ -3495,7 +3123,7 @@ enum ScanPhase {
 pub struct ScanTimings {
     /// `load_section_text`, per section.
     pub read_text: std::time::Duration,
-    /// `lowercase_fast` plus the prefilter over the whole section, per section.
+    /// `fold_lower` plus the prefilter over the whole section, per section.
     pub section_prefilter: std::time::Duration,
     /// The layout blob read and `SectionLayout::decode`, per scanned section.
     pub layout_decode: std::time::Duration,
@@ -3824,9 +3452,6 @@ impl<'a> SectionScanner<'a> {
                 section.char_len
             )));
         }
-        // A borrowed whole-section lowercase means every char of the section lowercases to itself, so
-        // every slice of it does too and the per-slice lowercasing can be skipped.
-        let borrowed = text.lowered_is_borrowed();
         let mut prefilters = ParagraphPrefilters::new(ParagraphPrefilters::ranges_increase(
             layout
                 .paragraphs
@@ -3844,7 +3469,7 @@ impl<'a> SectionScanner<'a> {
                 .tally(|timings| timings.paragraphs_evaluated += 1);
             let slice =
                 slice_section_text_str(&index, paragraph.start, paragraph.end, "paragraph")?;
-            let lowered = slice_lowered(slice, borrowed);
+            let lowered = text.lowered_slice(slice);
             let prefilter = match mode {
                 MatchMode::Strict => query.may_contain_all(&lowered),
                 MatchMode::Relaxed => query.may_contain_any(&lowered),
@@ -3905,7 +3530,7 @@ impl<'a> SectionScanner<'a> {
                         sentence.parent_end,
                         "paragraph",
                     )?;
-                    let parent_lowered = slice_lowered(parent_slice, borrowed);
+                    let parent_lowered = text.lowered_slice(parent_slice);
                     let prefilter = match mode {
                         MatchMode::Strict => query.may_contain_all(&parent_lowered),
                         MatchMode::Relaxed => query.may_contain_any(&parent_lowered),
@@ -3918,7 +3543,7 @@ impl<'a> SectionScanner<'a> {
                 continue;
             }
             let slice = slice_section_text_str(&index, sentence.start, sentence.end, "sentence")?;
-            let lowered = slice_lowered(slice, borrowed);
+            let lowered = text.lowered_slice(slice);
             let Some(score) = unit_score(query, mode, slice, &lowered, SearchHitKind::Sentence)
             else {
                 continue;
@@ -4342,16 +3967,6 @@ fn strict_phrase_known(query: &LexicalQuery) -> Option<bool> {
     query.phrase_is_token().map(|_| true)
 }
 
-/// The lowercase form of one unit slice. A whole section that lowercased to itself (`borrowed_section`)
-/// lowercases every slice of it to itself too.
-fn slice_lowered<'a>(slice: &'a str, borrowed_section: bool) -> Cow<'a, str> {
-    if borrowed_section {
-        Cow::Borrowed(slice)
-    } else {
-        lowercase_fast(slice)
-    }
-}
-
 /// Inserts `hit` into one section's hit vector, keeping the best `limit` hits in scan order.
 ///
 /// Within a section the ordering is score, then kind, then the unit start — the section id is
@@ -4397,116 +4012,6 @@ fn sort_scanned_hits(hits: &mut [ScannedUnitHit], section_ids: &[SectionId]) {
             })
             .then_with(|| left.start.cmp(&right.start))
     });
-}
-
-/// Drops the two section layout tables when they were written by a store version before LAYOUT-1,
-/// so the `CREATE TABLE IF NOT EXISTS` that follows builds the compact shape.
-///
-/// Adds the two additive metadata columns handle remapping needs to an existing
-/// `text_unit_documents_v2`. They are nullable on purpose: pre-feature rows mean "unknown ingest",
-/// and the first handle read repairs them through the ordinary open pipeline. Old binaries use
-/// explicit column lists everywhere, so they ignore both columns safely on rollback.
-fn ensure_handle_identity_columns(connection: &Connection) -> Result<(), ApplicationError> {
-    let mut statement = connection
-        .prepare("PRAGMA table_info(text_unit_documents_v2)")
-        .map_err(text_unit_index_error)?;
-    let columns = statement
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(text_unit_index_error)?;
-    let mut has_ingest = false;
-    let mut has_checksum = false;
-    for column in columns {
-        match column.map_err(text_unit_index_error)?.as_str() {
-            "ingest_fingerprint" => has_ingest = true,
-            "handle_checksum" => has_checksum = true,
-            _ => {}
-        }
-    }
-    if !has_ingest {
-        connection
-            .execute_batch("ALTER TABLE text_unit_documents_v2 ADD COLUMN ingest_fingerprint TEXT")
-            .map_err(text_unit_index_error)?;
-    }
-    if !has_checksum {
-        connection
-            .execute_batch("ALTER TABLE text_unit_documents_v2 ADD COLUMN handle_checksum TEXT")
-            .map_err(text_unit_index_error)?;
-    }
-    Ok(())
-}
-
-/// The test is the `id_hash` column: v11's `section_layout_v2` has no such column and its coverages
-/// are JSON. Dropping is idempotent, and the bump of `TEXT_UNIT_STORE_VERSION` in the same open makes
-/// every document stored by the previous version re-ingest on its next open, so nothing is read from
-/// the dropped rows.
-fn drop_section_layout_of_another_shape(connection: &Connection) -> Result<(), ApplicationError> {
-    let has_layout = connection
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'section_layout_v2'",
-            [],
-            |_| Ok(()),
-        )
-        .optional()
-        .map_err(text_unit_index_error)?
-        .is_some();
-    if !has_layout {
-        return Ok(());
-    }
-    let current = {
-        let mut statement = connection
-            .prepare("PRAGMA table_info(section_layout_v2)")
-            .map_err(text_unit_index_error)?;
-        let columns = statement
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(text_unit_index_error)?;
-        let mut current = false;
-        for column in columns {
-            if column.map_err(text_unit_index_error)? == "id_hash" {
-                current = true;
-            }
-        }
-        current
-    };
-    if current {
-        return Ok(());
-    }
-    connection
-        .execute_batch(
-            "DROP TABLE IF EXISTS section_layout_chunk_v2;
-             DROP TABLE IF EXISTS section_layout_v2;",
-        )
-        .map_err(text_unit_index_error)?;
-    Ok(())
-}
-
-/// The v5 search index kept its own FTS tables. Search now scans the stored section text, so they are
-/// dropped, and the file is vacuumed once to give their space back.
-fn drop_legacy_lexical_search_tables(connection: &Connection) -> Result<(), ApplicationError> {
-    let legacy_tables: i64 = connection
-        .query_row(
-            "SELECT count(*) FROM sqlite_master
-             WHERE type = 'table' AND name LIKE 'lexical!_search!_%' ESCAPE '!'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(text_unit_index_error)?;
-    if legacy_tables == 0 {
-        return Ok(());
-    }
-    connection
-        .execute_batch(
-            "DROP TABLE IF EXISTS lexical_search_fts_v5;
-             DROP TABLE IF EXISTS lexical_search_candidates_v5;
-             DROP TABLE IF EXISTS lexical_search_documents_v5;
-             DROP TABLE IF EXISTS lexical_search_units_v2;
-             DROP TABLE IF EXISTS lexical_search_documents_v2;
-             DROP TABLE IF EXISTS lexical_search_meta;",
-        )
-        .map_err(text_unit_index_error)?;
-    // Reclaim the space the dropped tables held. A failure here is harmless: the tables are gone and
-    // the file merely keeps its size.
-    let _ = connection.execute_batch("VACUUM");
-    Ok(())
 }
 
 /// One section's borrowed units and coverages, grouped in a single pass over the unit sets.

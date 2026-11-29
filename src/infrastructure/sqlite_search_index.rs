@@ -5,7 +5,7 @@ use async_trait::async_trait;
 
 use super::lexical::{
     LEXICAL_SEARCH_INDEX_VERSION, LexicalQuery, MAX_SNIPPET_CHARS, diversity_permutation,
-    lowercase_fast, match_snippet, score_lowered, text_unit_location,
+    fold_lower, match_snippet, score_lowered, text_unit_location,
 };
 use super::sqlite::{
     MatchMode, ScanOptions, ScannedUnitHit, SqliteDocumentRepository, SqliteTextUnitIndex,
@@ -20,16 +20,43 @@ use crate::domain::{
     TextLocator,
 };
 
+/// The most folded titles the memo holds; a fuller map is dropped rather than grown without a bound.
+const FOLDED_TITLE_MEMO_CAP: usize = 8192;
+
 /// Lexical search over the stored section text: no full-text index is built, the candidates are found by
 /// scanning `section_text_v3` and the unit boundaries of `section_layout_v2`.
 pub struct SqliteSearchIndex {
     repository: Arc<dyn DocumentRepository>,
     units: Arc<SqliteTextUnitIndex>,
+    /// The folded, lowercased form of every section title already answered, keyed by the title.
+    /// `collect_section_hits` needs it once per section per query, and the fold of a title is a pure
+    /// function of it, so one memo turns a per-query scan of every title into one lookup.
+    folded_titles: std::sync::Mutex<std::collections::HashMap<Box<str>, Arc<str>>>,
 }
 
 impl SqliteSearchIndex {
     pub fn new(repository: Arc<dyn DocumentRepository>, units: Arc<SqliteTextUnitIndex>) -> Self {
-        Self { repository, units }
+        Self {
+            repository,
+            units,
+            folded_titles: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// The folded, lowercased form of one section title, memoized across queries.
+    fn folded_title(&self, title: &str) -> Arc<str> {
+        if let Ok(mut memo) = self.folded_titles.lock() {
+            if let Some(folded) = memo.get(title) {
+                return Arc::clone(folded);
+            }
+            let folded: Arc<str> = Arc::from(fold_lower(title).as_ref());
+            if memo.len() >= FOLDED_TITLE_MEMO_CAP {
+                memo.clear();
+            }
+            memo.insert(Box::from(title), Arc::clone(&folded));
+            return folded;
+        }
+        Arc::from(fold_lower(title).as_ref())
     }
 
     /// Opens its own repository and text-unit store on `path` (tests, tools).
@@ -83,6 +110,7 @@ impl SqliteSearchIndex {
                 query,
                 mode,
                 &mut titles,
+                &mut |title| self.folded_title(title),
             );
         }
 
@@ -214,6 +242,7 @@ impl SqliteSearchIndex {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_section_hits(
     document: &Document,
     section: &Section,
@@ -222,8 +251,9 @@ fn collect_section_hits(
     query: &LexicalQuery,
     mode: MatchMode,
     hits: &mut Vec<LexicalSearchHit>,
+    folded_title: &mut dyn FnMut(&str) -> Arc<str>,
 ) {
-    let lowered = lowercase_fast(&section.title);
+    let lowered = folded_title(&section.title);
     let score = match mode {
         MatchMode::Strict => {
             if query.strict_match(&section.title, &lowered) {
@@ -277,6 +307,7 @@ fn collect_section_hits(
             query,
             mode,
             hits,
+            folded_title,
         );
     }
 }

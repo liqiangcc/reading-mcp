@@ -19,6 +19,7 @@ pub enum ReadingErrorCode {
     OcrRequired,
     Unreadable,
     Internal,
+    EmptySection,
 }
 
 impl ReadingErrorCode {
@@ -35,6 +36,7 @@ impl ReadingErrorCode {
             Self::OcrRequired => "ocr_required",
             Self::Unreadable => "unreadable",
             Self::Internal => "internal",
+            Self::EmptySection => "empty_section",
         }
     }
 }
@@ -53,16 +55,68 @@ pub struct ReadingError {
     pub pages: Option<usize>,
     /// The character count an `ocr_required` answer found, when the parser measured it.
     pub characters: Option<usize>,
+    /// The rare-case payloads, all behind one box so the `Err` side of `Result` stays small:
+    /// a source-view limit, a stale remap, or the next readable section of an empty section.
+    pub detail_extra: Option<Box<ReadingErrorExtra>>,
+}
+
+/// The payload an error code carries only in its rare cases. Exactly one field is ever filled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadingErrorExtra {
     /// The page, limit kind and numbers behind a source-view `too_large`
-    /// answer, when the renderer reported them. Boxed to keep the `Err` side
-    /// of `Result` small; a source-view limit is the rare case.
+    /// answer, when the renderer reported them.
     pub source_view: Option<Box<SourceViewLimitDetail>>,
-    /// The current handle a proven `stale_handle` remap names. Boxed for the same reason as
-    /// `source_view`: almost every error carries none.
+    /// The current handle a proven `stale_handle` remap names.
     pub retry_handle: Option<Box<String>>,
     /// The stale handle or cursor the caller sent, when the tool needs it to rebuild its arguments
     /// (`cite` replaces one element of its `at` array).
     pub retry_source: Option<Box<String>>,
+    /// The first readable section after the empty one an `empty_section` answer names:
+    /// `(handle, title)`, or `None` when the document has no readable section after it.
+    pub empty_section_next: Option<Box<(String, String)>>,
+}
+
+impl ReadingErrorExtra {
+    fn one(field: impl FnOnce(&mut Self)) -> Box<Self> {
+        let mut extra = Self {
+            source_view: None,
+            retry_handle: None,
+            retry_source: None,
+            empty_section_next: None,
+        };
+        field(&mut extra);
+        Box::new(extra)
+    }
+}
+
+impl ReadingError {
+    /// The source-view limit evidence, when the error carries it.
+    pub fn source_view(&self) -> Option<&SourceViewLimitDetail> {
+        self.detail_extra.as_deref()?.source_view.as_deref()
+    }
+
+    /// The proven current handle of a stale handle or cursor, when the error carries it.
+    pub fn retry_handle(&self) -> Option<&str> {
+        self.detail_extra
+            .as_deref()?
+            .retry_handle
+            .as_deref()
+            .map(String::as_str)
+    }
+
+    /// The stale handle or cursor the caller sent, when the error carries it.
+    pub fn retry_source(&self) -> Option<&str> {
+        self.detail_extra
+            .as_deref()?
+            .retry_source
+            .as_deref()
+            .map(String::as_str)
+    }
+
+    /// The first readable section after an empty section, `(handle, title)`, when there is one.
+    pub fn empty_section_next(&self) -> Option<&(String, String)> {
+        self.detail_extra.as_deref()?.empty_section_next.as_deref()
+    }
 }
 
 impl ReadingError {
@@ -74,16 +128,26 @@ impl ReadingError {
             chars: None,
             pages: None,
             characters: None,
-            source_view: None,
-            retry_handle: None,
-            retry_source: None,
+            detail_extra: None,
         }
     }
 
     /// Attaches the proven current handle of a stale handle or cursor.
     pub fn with_retry(mut self, source: impl Into<String>, handle: impl Into<String>) -> Self {
-        self.retry_source = Some(Box::new(source.into()));
-        self.retry_handle = Some(Box::new(handle.into()));
+        let source = Some(Box::new(source.into()));
+        let handle = Some(Box::new(handle.into()));
+        match self.detail_extra.as_deref_mut() {
+            Some(extra) => {
+                extra.retry_source = source;
+                extra.retry_handle = handle;
+            }
+            None => {
+                self.detail_extra = Some(ReadingErrorExtra::one(|extra| {
+                    extra.retry_source = source;
+                    extra.retry_handle = handle;
+                }));
+            }
+        }
         self
     }
 
@@ -109,6 +173,17 @@ impl ReadingError {
         Self::new(ReadingErrorCode::StaleHandle, detail)
     }
 
+    /// The `from` named a section that carries no text. `next` is the first readable section the
+    /// walk would have continued from, when one exists.
+    pub fn empty_section(detail: impl Into<String>, next: Option<(String, String)>) -> Self {
+        Self {
+            detail_extra: next.map(|next| {
+                ReadingErrorExtra::one(|extra| extra.empty_section_next = Some(Box::new(next)))
+            }),
+            ..Self::new(ReadingErrorCode::EmptySection, detail)
+        }
+    }
+
     pub fn too_long(chars: usize) -> Self {
         Self {
             chars: Some(chars),
@@ -127,11 +202,15 @@ impl From<ApplicationError> for ReadingError {
         // The layout backend's worker path measures neither count and stays unmeasured.
         // `source_view` keeps the renderer's limit evidence the same way, so the
         // hint names the page, the limit and the two numbers.
-        let (pages, characters, source_view) = match &error {
+        let (pages, characters, detail_extra) = match &error {
             ApplicationError::OcrRequired(evidence) => (evidence.pages, evidence.characters, None),
-            ApplicationError::SourceViewLimitExceeded(detail) => {
-                (None, None, Some(Box::new(*detail)))
-            }
+            ApplicationError::SourceViewLimitExceeded(detail) => (
+                None,
+                None,
+                Some(ReadingErrorExtra::one(|extra| {
+                    extra.source_view = Some(Box::new(*detail))
+                })),
+            ),
             _ => (None, None, None),
         };
         // No wildcard arm: a new `ApplicationError` variant must pick its v2 code here.
@@ -172,7 +251,7 @@ impl From<ApplicationError> for ReadingError {
         Self {
             pages,
             characters,
-            source_view,
+            detail_extra,
             ..Self::new(code, detail)
         }
     }
@@ -198,5 +277,6 @@ mod tests {
         assert_eq!(ReadingErrorCode::OcrRequired.as_str(), "ocr_required");
         assert_eq!(ReadingErrorCode::Unreadable.as_str(), "unreadable");
         assert_eq!(ReadingErrorCode::Internal.as_str(), "internal");
+        assert_eq!(ReadingErrorCode::EmptySection.as_str(), "empty_section");
     }
 }

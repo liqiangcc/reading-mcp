@@ -689,6 +689,67 @@ async fn search_total_counts_matches_and_hits_spread_across_sections() {
     client.cancel().await.expect("client should close cleanly");
 }
 
+/// Thirty Traditional sentences mentioning `數據`, spread over three sections: the fold must reach
+/// them from a Simplified query, and the true count and the section spread must cover them too.
+fn markdown_traditional_fold_book() -> String {
+    let mut book = String::from("# 田野筆記\n\n樸素的開場白。\n\n");
+    for (section, name) in [(1, "極光"), (2, "玄武岩"), (3, "燼")] {
+        book.push_str(&format!("## {name}\n\n"));
+        for sentence in 1..=10 {
+            book.push_str(&format!("第{section}節第{sentence}句提到數據的方式很直截了當。"));
+        }
+        book.push_str("\n\n");
+    }
+    book
+}
+
+#[tokio::test]
+async fn search_total_and_section_spread_cover_cross_script_matches() {
+    let directory = tempfile::tempdir().expect("temporary directory should be created");
+    let path = directory.path().join("fold.md");
+    tokio::fs::write(&path, markdown_traditional_fold_book())
+        .await
+        .expect("fixture should be written");
+    let client = start_client(directory.path(), &directory.path().join("state")).await;
+    let doc = v2_open(&client, &path).await["doc"]
+        .as_str()
+        .expect("doc handle")
+        .to_owned();
+
+    // The book is written in Traditional; the query is the Simplified spelling of the same word.
+    let found = payload(
+        &call(
+            &client,
+            "search",
+            json!({ "doc": doc, "query": "数据", "limit": 10 }),
+        )
+        .await,
+    );
+    assert_eq!(
+        found["total"], 30,
+        "the cross-script matches count in the true total: {found}"
+    );
+    let hits = found["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 10, "the page is full: {found}");
+    let sections: std::collections::HashSet<&str> = hits
+        .iter()
+        .map(|hit| hit_section(hit[0].as_str().expect("handle")))
+        .collect();
+    assert_eq!(
+        sections.len(),
+        3,
+        "the folded matches take part in the interleaving: page 1 spans all 3 sections: {found}"
+    );
+    for hit in hits {
+        assert!(
+            hit[1].as_str().expect("snippet").contains("數據"),
+            "the hit quotes the book's own script: {found}"
+        );
+    }
+
+    client.cancel().await.expect("client should close cleanly");
+}
+
 #[tokio::test]
 async fn search_a_single_section_document_still_returns_its_best_hits() {
     let directory = tempfile::tempdir().expect("temporary directory should be created");

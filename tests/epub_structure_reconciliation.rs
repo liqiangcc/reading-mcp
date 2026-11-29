@@ -120,6 +120,52 @@ async fn ncx_navigation_can_supply_canonical_title_without_being_relabelled_epub
     assert_eq!(structure["sections"][0]["provenance"], "epub_ncx");
 }
 
+#[tokio::test]
+async fn a_headingless_page_is_titled_by_its_file_stem_never_the_epub_source_uri() {
+    let document = parse(build_unheaded_fixture()).await;
+
+    assert_eq!(document.root_sections.len(), 2);
+    let unheaded = &document.root_sections[0];
+    assert_eq!(unheaded.title, "platepage");
+    assert!(
+        !unheaded.title.starts_with("epub:"),
+        "the title must never be the source URI: {}",
+        unheaded.title
+    );
+    let structure = structure_map(&document);
+    assert_eq!(structure["sections"][0]["canonical_title"], "platepage");
+
+    // Negative case: a page with a real heading keeps its heading title.
+    let headed = &document.root_sections[1];
+    assert_eq!(headed.title, "Visible Chapter");
+    assert_eq!(
+        structure["sections"][1]["canonical_title"],
+        "Visible Chapter"
+    );
+}
+
+#[tokio::test]
+async fn a_navigation_label_wins_over_the_file_stem_on_a_headingless_page() {
+    let document = parse(build_unheaded_nav_fixture()).await;
+
+    assert_eq!(document.root_sections.len(), 3);
+    // The image-only entry resolves its label from the `alt` text.
+    assert_eq!(document.root_sections[0].title, "Cover Plate");
+    // Negative case: an empty navigation label cannot overwrite the file stem.
+    assert_eq!(document.root_sections[1].title, "blankpage");
+    assert_eq!(document.root_sections[2].title, "Visible Chapter");
+
+    let structure = structure_map(&document);
+    assert_eq!(structure["applied_navigation_nodes"], 3);
+    assert!(
+        structure["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "empty_navigation_label")
+    );
+}
+
 async fn parse(bytes: Vec<u8>) -> reading_mcp::domain::Document {
     EpubParser::new(ArchiveLimits::default())
         .parse(RetrievedResource {
@@ -287,6 +333,79 @@ fn build_ncx_fixture() -> Vec<u8> {
         (
             "OPS/chapter.xhtml",
             r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1 id="chapter">Visible Chapter</h1><p>Body.</p></body></html>"#
+                .into(),
+        ),
+    ])
+}
+
+/// Two spine documents, no navigation at all: the first has neither a heading nor an in-page
+/// `<title>`, so its only names are the entry path; the second has a real heading.
+fn build_unheaded_fixture() -> Vec<u8> {
+    build_zip(vec![
+        ("mimetype", "application/epub+zip".into()),
+        ("META-INF/container.xml", container_xml().into()),
+        (
+            "OPS/package.opf",
+            package(
+                r#"<item id="plate" href="Text/platepage.xhtml" media-type="application/xhtml+xml"/>
+<item id="chapter" href="Text/chapter.xhtml" media-type="application/xhtml+xml"/>"#,
+                r#"<itemref idref="plate"/><itemref idref="chapter"/>"#,
+                None,
+            ),
+        ),
+        (
+            "OPS/Text/platepage.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Unheaded body.</p></body></html>"#
+                .into(),
+        ),
+        (
+            "OPS/Text/chapter.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Visible Chapter</h1><p>Body.</p></body></html>"#
+                .into(),
+        ),
+    ])
+}
+
+/// Navigation over three unheaded or headed pages: one entry is image-only with an `alt` label,
+/// one has an empty label, one is an ordinary labelled link to a headed page.
+fn build_unheaded_nav_fixture() -> Vec<u8> {
+    build_zip(vec![
+        ("mimetype", "application/epub+zip".into()),
+        ("META-INF/container.xml", container_xml().into()),
+        (
+            "OPS/package.opf",
+            package(
+                r#"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="cover" href="Text/coverpage.xhtml" media-type="application/xhtml+xml"/>
+<item id="blank" href="Text/blankpage.xhtml" media-type="application/xhtml+xml"/>
+<item id="chapter" href="Text/chapter.xhtml" media-type="application/xhtml+xml"/>"#,
+                r#"<itemref idref="cover"/><itemref idref="blank"/><itemref idref="chapter"/>"#,
+                None,
+            ),
+        ),
+        (
+            "OPS/nav.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+<nav epub:type="toc"><ol>
+<li><a href="Text/coverpage.xhtml"><img src="images/cover.png" alt="Cover Plate"/></a></li>
+<li><a href="Text/blankpage.xhtml"></a></li>
+<li><a href="Text/chapter.xhtml">Visible Chapter</a></li>
+</ol></nav></body></html>"#
+                .into(),
+        ),
+        (
+            "OPS/Text/coverpage.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Cover body.</p></body></html>"#
+                .into(),
+        ),
+        (
+            "OPS/Text/blankpage.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Blank body.</p></body></html>"#
+                .into(),
+        ),
+        (
+            "OPS/Text/chapter.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Visible Chapter</h1><p>Body.</p></body></html>"#
                 .into(),
         ),
     ])

@@ -421,6 +421,7 @@ impl Document {
                 block_map,
                 section,
                 profile,
+                false,
                 &mut sections,
                 &mut paragraph_source_order,
                 &mut sentence_source_order,
@@ -462,6 +463,7 @@ fn collect_section_segmentation(
     block_map: Option<&NormalizedBlockMap>,
     section: &Section,
     profile: SegmentationProfile<'_>,
+    in_references_section: bool,
     out: &mut Vec<SectionSegmentation>,
     paragraph_source_order: &mut usize,
     sentence_source_order: &mut usize,
@@ -471,6 +473,13 @@ fn collect_section_segmentation(
         pdf_sentence_rules,
         document_names,
     } = profile;
+    // PDF-7d (#232): a references block is not a masthead. The block is found the way a reader
+    // finds it: the section title names it, or one of its paragraphs carries the heading, or the
+    // paragraph is a numbered citation list. The flag is inherited by child sections, because a
+    // `References` section's subsections are still citations. Every other format keeps today's
+    // guard, so the flag never leaves a PDF.
+    let references_section = guard == FallbackGuardProfile::PdfProse
+        && (in_references_section || is_references_section_title(&section.title));
     let index = section.normalized_text_index();
     // The section's own blocks, in map order, are also the lookup table for every paragraph's
     // content class: a paragraph can only be a block of its own section.
@@ -580,8 +589,11 @@ fn collect_section_segmentation(
                 // paragraph they flag never reaches the per-sentence pass. Otherwise the
                 // paragraph stays refused only when one of its own sentences carries the
                 // missing-space count.
+                let references_block = references_section
+                    || (guard == FallbackGuardProfile::PdfProse
+                        && paragraph_is_references_block(text, guard));
                 if contains_doubled_character_token(text)
-                    || has_bibliographic_metadata_run(text, guard)
+                    || (has_bibliographic_metadata_run(text, guard) && !references_block)
                 {
                     eligibility = SentenceEligibility::CoarseParagraphOnly;
                 } else {
@@ -714,6 +726,7 @@ fn collect_section_segmentation(
             block_map,
             child,
             profile,
+            references_section,
             out,
             paragraph_source_order,
             sentence_source_order,
@@ -1566,6 +1579,32 @@ const MIN_DOUBLED_RUN_CHARS: usize = 6;
 const MIN_BIBLIOGRAPHIC_MARKERS: usize = 4;
 const BIBLIOGRAPHIC_WINDOW_WORDS: usize = 10;
 
+/// PDF-7d (#232): a masthead verdict is density plus one strong marker, or a short paragraph.
+/// A running head with dates reaches four markers without naming a volume, a DOI or a right, and
+/// a paragraph short enough to be a two-line header is cheap to keep coarse; a real masthead has
+/// `Vol.146`, `No.3642` or `pp.347-353` in the same window.
+const SHORT_MASTHEAD_PARAGRAPH_CHARS: usize = 400;
+
+/// PDF-7d (#232): a numbered citation list (`[1] Author, ... doi:...`) carries a DOI or a volume
+/// in every entry, so the paragraph-level bibliographic density fires on it. Two strong markers
+/// is what separates such a list from body prose that happens to start with a bracket number.
+const MIN_REFERENCES_CITATION_STRONG_MARKERS: usize = 2;
+
+/// The names a references section title or a references heading line can carry. `参考文献` is the
+/// Chinese title; the letterspaced LaTeX form (`R EFERENCES`) is matched after whitespace is
+/// dropped.
+const REFERENCES_NAMES: [&str; 5] = [
+    "references",
+    "bibliography",
+    "literature cited",
+    "works cited",
+    "参考文献",
+];
+
+/// A heading line is short; anything longer is a sentence that mentions a reference, not the
+/// heading of a block. The longest letterspaced form here is under 40 characters.
+const REFERENCES_HEADING_MAX_CHARS: usize = 64;
+
 /// PDF-7a (#232): the words that open a table, figure, panel, chart, algorithm or listing block.
 /// The leading alphabetic run of the block's first line must be one of these, so `Tabletop` and
 /// `Figures` are not captions.
@@ -2030,27 +2069,60 @@ fn token_is_pairwise_doubled(token: &[char]) -> bool {
 /// digits), dates, links, and rights markers also appear inside legitimate prose, so
 /// the signal is *density*: a masthead packs several markers into a handful of words
 /// while citation-dense prose spreads them across sentences.
+///
+/// PDF-7d (#232): density alone is not a masthead. A running head plus a date or a volume in
+/// the next sentence reaches four markers in ten words and is ordinary body prose. The best
+/// window must also carry one *strong* marker - a volume/number/pages word with its number, a
+/// DOI or URL, or a rights marker - unless the paragraph is short enough (a two-line header)
+/// that keeping it coarse costs almost nothing. Every other format keeps #139's density rule.
 fn has_bibliographic_metadata_run(text: &str, guard: FallbackGuardProfile) -> bool {
     let markers = bibliographic_marker_counts(text, guard);
     if markers.len() < MIN_BIBLIOGRAPHIC_MARKERS {
         return false;
     }
     let window = BIBLIOGRAPHIC_WINDOW_WORDS.min(markers.len());
-    let mut best = 0usize;
-    let mut current: usize = markers[..window].iter().sum();
-    best = best.max(current);
-    for index in window..markers.len() {
-        current += markers[index];
-        current -= markers[index - window];
-        best = best.max(current);
+    let mut current = 0usize;
+    let mut current_strong = 0usize;
+    for marker in &markers[..window] {
+        current += marker.count;
+        current_strong += usize::from(marker.strong);
     }
-    best >= MIN_BIBLIOGRAPHIC_MARKERS
+    let mut best = current;
+    let mut best_strong = current_strong > 0;
+    for index in window..markers.len() {
+        current += markers[index].count;
+        current -= markers[index - window].count;
+        current_strong += usize::from(markers[index].strong);
+        current_strong -= usize::from(markers[index - window].strong);
+        if current > best || (current == best && current_strong > 0) {
+            best = current;
+            best_strong = current_strong > 0;
+        }
+    }
+    if best < MIN_BIBLIOGRAPHIC_MARKERS {
+        return false;
+    }
+    guard != FallbackGuardProfile::PdfProse
+        || best_strong
+        || text.chars().count() < SHORT_MASTHEAD_PARAGRAPH_CHARS
+}
+
+/// One word's bibliographic evidence: how many markers it carries, and whether one of them is
+/// strong (`Vol.146`, `No.3642`, `pp.347`, a DOI or URL, a rights marker). A date is a marker but
+/// not a strong one: a running head carries dates without being a masthead.
+#[derive(Clone, Copy, Debug, Default)]
+struct BibliographicMarker {
+    count: usize,
+    strong: bool,
 }
 
 /// Per-word bibliographic marker counts used for the density check. `guard` decides only the
 /// PDF date rule (`PdfProse`): every other format counts a year beside a month as its own marker,
 /// exactly as #139 wrote it.
-fn bibliographic_marker_counts(text: &str, guard: FallbackGuardProfile) -> Vec<usize> {
+fn bibliographic_marker_counts(
+    text: &str,
+    guard: FallbackGuardProfile,
+) -> Vec<BibliographicMarker> {
     let words = text
         .split(|ch: char| !ch.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -2061,16 +2133,19 @@ fn bibliographic_marker_counts(text: &str, guard: FallbackGuardProfile) -> Vec<u
         let next_is_number = words
             .get(index + 1)
             .is_some_and(|next| next.chars().next().is_some_and(|ch| ch.is_ascii_digit()));
-        let mut count = 0usize;
+        let mut marker = BibliographicMarker::default();
         if matches!(
             lower.as_str(),
             "vol" | "volume" | "no" | "number" | "issue" | "series" | "pp" | "p" | "pages"
         ) && next_is_number
         {
-            count += 1;
+            marker.count += 1;
+            // `series` names a series, not a volume, number or page: a masthead's strong marker
+            // is a volume/number/pages word followed by its number.
+            marker.strong = lower != "series";
         }
         if is_month_word(&lower) && nearby_number(&words, index) {
-            count += 1;
+            marker.count += 1;
         }
         if word.len() == 4
             && word.bytes().all(|byte| byte.is_ascii_digit())
@@ -2078,21 +2153,215 @@ fn bibliographic_marker_counts(text: &str, guard: FallbackGuardProfile) -> Vec<u
             && (1800..=2099).contains(&year)
             && !(guard == FallbackGuardProfile::PdfProse && near_month_word(&words, index))
         {
-            count += 1;
+            marker.count += 1;
         }
         if lower.contains("http")
             || lower.contains("www.")
             || lower.contains("url")
             || lower == "doi"
         {
-            count += 1;
+            marker.count += 1;
+            marker.strong = true;
         }
         if matches!(lower.as_str(), "copyright" | "isbn" | "issn") {
-            count += 1;
+            marker.count += 1;
+            marker.strong = true;
         }
-        counts.push(count);
+        counts.push(marker);
     }
     counts
+}
+
+/// PDF-7d (#232): is this paragraph part of a references block, even when the section title does
+/// not say so? A line that is a references heading (`References`, `R EFERENCES`) or a numbered
+/// citation list with two strong markers is a bibliography, not a masthead.
+fn paragraph_is_references_block(text: &str, guard: FallbackGuardProfile) -> bool {
+    text.lines().any(is_references_heading_line)
+        || (opens_with_numbered_citation(text)
+            && strong_marker_count(text, guard) >= MIN_REFERENCES_CITATION_STRONG_MARKERS)
+}
+
+/// A section title names a references block when it carries one of the reference names:
+/// `References`, `7 References`, `REFERENCES AND NOTES`, `Bibliography`, `Works Cited`.
+fn is_references_section_title(title: &str) -> bool {
+    let normalized = normalize_heading(title);
+    if normalized.is_empty() {
+        return false;
+    }
+    let unspaced = without_whitespace(&normalized);
+    REFERENCES_NAMES.iter().any(|name| {
+        contains_references_name(&normalized, name) || unspaced.contains(&without_whitespace(name))
+    })
+}
+
+/// A line of a paragraph is a references heading when it *is* the heading, possibly followed by
+/// the first citation (`REFERENCES [1] M. Armbrust ...`) or by a colon. LaTeX letterspaces the
+/// word (`R EFERENCES`), so the comparison is repeated with the whitespace dropped.
+fn is_references_heading_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > REFERENCES_HEADING_MAX_CHARS
+        || !references_heading_could_match(trimmed)
+    {
+        return false;
+    }
+    let normalized = normalize_heading(trimmed);
+    if normalized.is_empty() {
+        return false;
+    }
+    if REFERENCES_NAMES
+        .iter()
+        .any(|name| starts_with_references_name(&normalized, name))
+    {
+        return true;
+    }
+    // `R EFERENCES`, `R E F E R E N C E S`: dropping the whitespace restores the word, and the
+    // character after it must not continue it (`Referencesarelisted` is a sentence).
+    let unspaced = without_whitespace(&normalized);
+    REFERENCES_NAMES.iter().any(|name| {
+        let name = without_whitespace(name);
+        unspaced.strip_prefix(&name).is_some_and(|rest| {
+            !rest
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_lowercase())
+        })
+    })
+}
+
+/// Cheap rejection before `normalize_heading` allocates: the first word that is not a section
+/// number has to start with one of the names' first letters. A paragraph's lines are scanned for
+/// every PDF prose paragraph, so the common line pays one pass and no allocation.
+fn references_heading_could_match(line: &str) -> bool {
+    for token in line.split_whitespace().take(3) {
+        if token_is_section_number(token) {
+            continue;
+        }
+        let Some(first) = token.chars().find(|ch| ch.is_alphabetic()) else {
+            continue;
+        };
+        return matches!(first.to_ascii_lowercase(), 'r' | 'b' | 'w' | 'l' | '参');
+    }
+    false
+}
+
+fn token_is_section_number(token: &str) -> bool {
+    let token = token.trim_matches(['.', ')', ':', '-']);
+    if token.is_empty() {
+        return false;
+    }
+    if token.chars().all(|ch| ch.is_ascii_digit()) {
+        return true;
+    }
+    token.len() <= 7
+        && token.chars().all(|ch| {
+            matches!(
+                ch.to_ascii_lowercase(),
+                'i' | 'v' | 'x' | 'l' | 'c' | 'd' | 'm'
+            )
+        })
+}
+
+/// A citation list opens with `[n]`: `[1] A. Author, ...`.
+fn opens_with_numbered_citation(text: &str) -> bool {
+    let mut chars = text.trim_start().chars();
+    if chars.next() != Some('[') {
+        return false;
+    }
+    let mut saw_digit = false;
+    for ch in chars {
+        if ch.is_ascii_digit() {
+            saw_digit = true;
+            continue;
+        }
+        return saw_digit && ch == ']';
+    }
+    false
+}
+
+fn strong_marker_count(text: &str, guard: FallbackGuardProfile) -> usize {
+    bibliographic_marker_counts(text, guard)
+        .iter()
+        .filter(|marker| marker.strong)
+        .count()
+}
+
+/// Lowercase, collapse whitespace, trim punctuation, and drop a leading section number or Roman
+/// numeral (`7 References`, `7.1 References`, `IV. Works Cited`).
+fn normalize_heading(text: &str) -> String {
+    let lowered = text.trim().to_lowercase();
+    let collapsed = lowered.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed
+        .trim_matches(|ch: char| !ch.is_alphanumeric())
+        .to_string();
+    let mut rest = trimmed.as_str();
+    loop {
+        let next = rest.trim_start_matches(|ch: char| {
+            ch.is_ascii_digit() || ch.is_whitespace() || matches!(ch, '.' | ':' | '#' | '-' | '§')
+        });
+        if next.len() == rest.len() {
+            break;
+        }
+        rest = next;
+    }
+    if let Some(roman) = roman_numeral_prefix(rest) {
+        rest = roman;
+    }
+    rest.to_string()
+}
+
+/// `iv. works cited` -> `works cited`; `references` has no numeral prefix and is returned as is.
+fn roman_numeral_prefix(text: &str) -> Option<&str> {
+    let numeral_len = text
+        .chars()
+        .take_while(|ch| {
+            matches!(
+                ch.to_ascii_lowercase(),
+                'i' | 'v' | 'x' | 'l' | 'c' | 'd' | 'm'
+            )
+        })
+        .count();
+    if numeral_len == 0 || numeral_len > 6 {
+        return None;
+    }
+    let rest = &text[numeral_len..];
+    let trimmed = rest.trim_start_matches(['.', ')', ':', '-', ' ']);
+    (trimmed.len() < rest.len()).then_some(trimmed)
+}
+
+fn without_whitespace(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+fn contains_references_name(text: &str, name: &str) -> bool {
+    if !name.is_ascii() {
+        return text.contains(name);
+    }
+    let mut offset = 0usize;
+    while let Some(found) = text[offset..].find(name) {
+        let start = offset + found;
+        let end = start + name.len();
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn starts_with_references_name(text: &str, name: &str) -> bool {
+    let Some(rest) = text.strip_prefix(name) else {
+        return false;
+    };
+    rest.chars().next().is_none_or(|ch| !ch.is_alphanumeric())
 }
 
 fn is_month_word(word: &str) -> bool {

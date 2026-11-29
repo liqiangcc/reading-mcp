@@ -65,6 +65,8 @@ jobs:
     needs: [resolve]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      measure: ${{ steps.verify.outputs.measure }}
     steps:
       - uses: actions/checkout@v4
       - name: Check out the base and head trees
@@ -100,12 +102,25 @@ jobs:
           cargo build --release --locked --bin reading-mcp \
             --manifest-path head-src/Cargo.toml --target-dir target 2>&1 | tail -5
           cp target/release/reading-mcp "$RUNNER_TEMP/out/reading-mcp-head"
+      # Identical binaries are only legal when src/ is identical: a change confined to
+      # tests/ or to test-only Cargo configuration cannot affect the reading-mcp binary
+      # and passes with nothing to measure instead of failing the workflow. A real src/
+      # change whose binaries still come out byte-identical means the build is reusing
+      # artifacts it must not, and keeps failing.
       - name: Verify the binaries differ when the trees differ
+        id: verify
         run: |
-          if [ "${{ needs.resolve.outputs.base }}" != "${{ needs.resolve.outputs.head }}" ] \
-              && cmp -s "$RUNNER_TEMP/out/reading-mcp-base" "$RUNNER_TEMP/out/reading-mcp-head"; then
-            echo "::error::base and head binaries are identical for different commits"
-            exit 1
+          echo "measure=true" >> "$GITHUB_OUTPUT"
+          if cmp -s "$RUNNER_TEMP/out/reading-mcp-base" "$RUNNER_TEMP/out/reading-mcp-head"; then
+            src_base=$(git -C base-src rev-parse HEAD:src)
+            src_head=$(git -C head-src rev-parse HEAD:src)
+            if [ "${{ needs.resolve.outputs.base }}" != "${{ needs.resolve.outputs.head }}" ] \
+                && [ "$src_base" != "$src_head" ]; then
+              echo "::error::base and head binaries are identical although src/ differs: the build is reusing artifacts it must not"
+              exit 1
+            fi
+            echo "base and head binaries are byte-identical and src/ is identical: nothing to measure"
+            echo "measure=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Upload both binaries
         uses: actions/upload-artifact@v4
@@ -118,6 +133,7 @@ jobs:
 
   corpus:
     needs: [build, resolve]
+    if: needs.build.outputs.measure == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -165,6 +181,7 @@ jobs:
 
   readpath:
     needs: [build, resolve]
+    if: needs.build.outputs.measure == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -415,8 +432,8 @@ jobs:
           retention-days: 7
 
   report:
-    needs: [analyze, corpus-recheck, readpath-recheck, resolve]
-    if: always() && needs.analyze.result == 'success'
+    needs: [analyze, corpus-recheck, readpath-recheck, resolve, build]
+    if: always() && (needs.analyze.result == 'success' || needs.build.outputs.measure == 'false')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -441,7 +458,24 @@ jobs:
         with:
           name: perf-ab-analysis
           path: ${{ runner.temp }}/analysis
+      - name: Nothing-to-measure summary
+        if: needs.build.outputs.measure == 'false'
+        run: |
+          mkdir -p "$RUNNER_TEMP/final"
+          {
+            echo '# perf-ab: base vs head on the same runner'
+            echo ''
+            echo '**PASS — binaries identical: nothing to measure.**'
+            echo ''
+            echo 'The base and head builds are byte-identical and src/ is identical too:'
+            echo 'the change under test cannot affect the released binary, so the corpus'
+            echo 'and read-path measurement jobs were skipped and the verdict is a pass.'
+          } > "$RUNNER_TEMP/final/perf-ab.md"
+          cat "$RUNNER_TEMP/final/perf-ab.md" >> "$GITHUB_STEP_SUMMARY"
+          echo '{"phase": "final", "verdict": "PASS", "reason": "binaries identical: nothing to measure"}' \
+            > "$RUNNER_TEMP/final/perf-ab.json"
       - name: Final analysis and summary
+        if: needs.build.outputs.measure != 'false'
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/final" "$RUNNER_TEMP/all"

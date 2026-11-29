@@ -383,6 +383,9 @@ fn locator_value(locator: &TextLocator) -> Value {
 pub struct ErrorView {
     pub error: &'static str,
     pub hint: String,
+    /// The first readable section after the empty one, for `empty_section`: `[handle, title]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<(String, String)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry: Option<Value>,
 }
@@ -393,6 +396,9 @@ impl ErrorView {
         Self {
             error: error.code.as_str(),
             hint: hint(error),
+            next: error
+                .empty_section_next()
+                .map(|(handle, title)| (handle.clone(), title.clone())),
             retry,
         }
     }
@@ -426,6 +432,24 @@ fn hint(error: &ReadingError) -> String {
         ReadingErrorCode::Internal => {
             "服务内部错误（存储或索引失败），请稍后重试；若持续失败请检查服务状态。".to_owned()
         }
+        ReadingErrorCode::EmptySection => empty_section_hint(error),
+    }
+}
+
+/// An `empty_section` hint says the asked-for section has no text and points at the first readable
+/// section the walk would have continued from — the exact section the answer also names: after it
+/// reading forward, before it reading backward.
+fn empty_section_hint(error: &ReadingError) -> String {
+    let backward = error.detail.starts_with("backward:");
+    match (error.empty_section_next(), backward) {
+        (Some((_, title)), false) => {
+            format!("请求的节没有文本内容，请从下一可读节《{title}》继续阅读。")
+        }
+        (Some((_, title)), true) => {
+            format!("请求的节没有文本内容，请从向前相邻的可读节《{title}》继续阅读。")
+        }
+        (None, false) => "请求的节没有文本内容，且其后没有可读的节。".to_owned(),
+        (None, true) => "请求的节没有文本内容，且其前没有可读的节。".to_owned(),
     }
 }
 
@@ -441,7 +465,7 @@ const OCR_REQUIRED_ROUTES: &str =
 /// hit: the document is fine, only the original-page image cannot be rendered, and the text is
 /// still readable. Every other limit rejection keeps the generic advice.
 fn too_large_hint(error: &ReadingError) -> String {
-    match &error.source_view {
+    match error.source_view() {
         Some(detail) => source_view_limit_hint(detail),
         None => "来源超出资源上限（文件或 OCR 输入过大），请换一个更小的来源。".to_owned(),
     }
@@ -554,7 +578,7 @@ pub fn too_long_retry(request: &ReadRequest, error: &ReadingError) -> Option<Val
 }
 
 fn stale_target(error: &ReadingError) -> Option<&str> {
-    (error.code == ReadingErrorCode::StaleHandle).then_some(error.retry_handle.as_ref()?.as_str())
+    (error.code == ReadingErrorCode::StaleHandle).then_some(error.retry_handle()?)
 }
 
 /// The `retry` object of a proven stale `read`: the same call with `from` replaced by the current handle.
@@ -604,7 +628,7 @@ pub fn stale_search_retry(request: &SearchRequest, error: &ReadingError) -> Opti
 
 pub fn stale_cite_retry(request: &CiteRequest, error: &ReadingError) -> Option<Value> {
     let target = stale_target(error)?;
-    let source = error.retry_source.as_ref()?.as_str();
+    let source = error.retry_source()?;
     let at = request
         .at
         .iter()
@@ -627,11 +651,37 @@ pub fn stale_source_view_retry(
     Some(json!({ "at": target }))
 }
 
+/// The `retry` object of an `empty_section` answer: the same read from the first readable section
+/// after the empty one, exactly the section the `next` field names. When the document has no
+/// readable section after it there is nothing to retry, and the answer carries no `retry`.
+pub fn empty_section_read_retry(request: &ReadRequest, error: &ReadingError) -> Option<Value> {
+    if error.code != ReadingErrorCode::EmptySection {
+        return None;
+    }
+    let (handle, _) = error.empty_section_next()?;
+    let mut retry = Map::new();
+    retry.insert("from".into(), Value::String(handle.clone()));
+    if let Some(unit) = &request.unit {
+        retry.insert("unit".into(), Value::String(unit.clone()));
+    }
+    if let Some(max_chars) = request.max_chars {
+        retry.insert("max_chars".into(), json!(max_chars));
+    }
+    if let Some(direction) = &request.direction {
+        retry.insert("direction".into(), Value::String(direction.clone()));
+    }
+    if let Some(back) = request.back.filter(|back| *back > 0) {
+        retry.insert("back".into(), json!(back));
+    }
+    Some(Value::Object(retry))
+}
+
 /// The `retry` object of a v2 error, or `None` when repeating the call would not be exactly right.
 pub fn retry_for(error: &ReadingError) -> Option<Value> {
     match error.code {
         ReadingErrorCode::FetchFailed => Some(json!({ "wait_seconds": FETCH_RETRY_WAIT_SECONDS })),
-        // `too_long` carries its own retry, built from the request by `too_long_retry`.
+        // `too_long` carries its own retry, built from the request by `too_long_retry`, and
+        // `empty_section` carries its own, built by `empty_section_read_retry`.
         ReadingErrorCode::NotOpened
         | ReadingErrorCode::UnknownHandle
         | ReadingErrorCode::StaleHandle
@@ -641,7 +691,8 @@ pub fn retry_for(error: &ReadingError) -> Option<Value> {
         | ReadingErrorCode::BlockedSource
         | ReadingErrorCode::OcrRequired
         | ReadingErrorCode::Unreadable
-        | ReadingErrorCode::Internal => None,
+        | ReadingErrorCode::Internal
+        | ReadingErrorCode::EmptySection => None,
     }
 }
 
@@ -1071,6 +1122,60 @@ mod tests {
         assert!(retry_for(&ReadingError::too_long(900)).is_none());
     }
 
+    /// An `empty_section` answer names the first readable section in `next`, and its hint
+    /// points at the same section; without a readable section after it neither field appears.
+    #[test]
+    fn empty_section_names_the_next_readable_section() {
+        let error = ReadingError::empty_section(
+            "section 0 carries no text",
+            Some(("d3~9f2c.s1".into(), "Second Chapter".into())),
+        );
+        assert_eq!(error.code.as_str(), "empty_section");
+        assert_eq!(
+            compact(&ErrorView::new(&error, None)),
+            r#"{"error":"empty_section","hint":"请求的节没有文本内容，请从下一可读节《Second Chapter》继续阅读。","next":["d3~9f2c.s1","Second Chapter"]}"#
+        );
+        let terminal = ReadingError::empty_section("section 0 carries no text", None);
+        assert_eq!(
+            compact(&ErrorView::new(&terminal, None)),
+            r#"{"error":"empty_section","hint":"请求的节没有文本内容，且其后没有可读的节。"}"#
+        );
+        let backward = ReadingError::empty_section(
+            "backward: section 0 carries no text",
+            Some(("d3~9f2c.s0".into(), "First Chapter".into())),
+        );
+        assert!(
+            compact(&ErrorView::new(&backward, None)).contains("向前相邻的可读节《First Chapter》"),
+            "a backward walk names the readable section before the empty one"
+        );
+    }
+
+    /// The `empty_section` retry repeats the caller's arguments with `from` replaced by the
+    /// first readable section, and is absent when there is no such section.
+    #[test]
+    fn empty_section_retry_repeats_the_call_from_the_next_readable_section() {
+        let request = super::ReadRequest {
+            from: "d3~9f2c.s0".into(),
+            unit: Some("sentence".into()),
+            max_chars: Some(4000),
+            direction: None,
+            back: Some(2),
+        };
+        let error = ReadingError::empty_section(
+            "section 0 carries no text",
+            Some(("d3~9f2c.s1".into(), "Second Chapter".into())),
+        );
+        let retry = super::empty_section_read_retry(&request, &error).expect("a retry");
+        assert_eq!(
+            retry,
+            serde_json::json!({"from":"d3~9f2c.s1","unit":"sentence","max_chars":4000,"back":2})
+        );
+        let terminal = ReadingError::empty_section("section 0 carries no text", None);
+        assert!(super::empty_section_read_retry(&request, &terminal).is_none());
+        // Only an `empty_section` answer carries this retry.
+        assert!(super::empty_section_read_retry(&request, &ReadingError::too_long(900)).is_none());
+    }
+
     /// Every source-view limit kind answers `too_large` with a hint naming the page, and the
     /// measured value and configured limit when the renderer knows them.
     #[test]
@@ -1157,7 +1262,7 @@ mod tests {
     #[test]
     fn other_too_large_keeps_the_generic_hint() {
         let error = ReadingError::from(ApplicationError::ResourceLimitExceeded("big".into()));
-        assert!(error.source_view.is_none());
+        assert!(error.source_view().is_none());
         assert_eq!(
             super::hint(&error),
             "来源超出资源上限（文件或 OCR 输入过大），请换一个更小的来源。"

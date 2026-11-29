@@ -385,6 +385,63 @@ pub fn epub_book() -> Vec<u8> {
     writer.finish().expect("ZIP finish").into_inner()
 }
 
+/// An EPUB whose first chapter is a heading-only front-matter page: the section exists and
+/// carries no text. Every string is invented.
+pub fn epub_book_with_empty_chapter() -> Vec<u8> {
+    let cursor = Cursor::new(Vec::new());
+    let mut writer = ZipWriter::new(cursor);
+    let options = SimpleFileOptions::default();
+    let entries: [(&str, &str); 6] = [
+        ("mimetype", "application/epub+zip"),
+        (
+            "META-INF/container.xml",
+            r#"<?xml version="1.0"?>
+<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>
+<rootfile full-path="OPS/package.opf" media-type="application/oebps-package+xml"/>
+</rootfiles></container>"#,
+        ),
+        (
+            "OPS/package.opf",
+            r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Empty Chapter Epub</dc:title></metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="titlepage" href="titlepage.xhtml" media-type="application/xhtml+xml"/>
+    <item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="titlepage"/><itemref idref="chapter"/></spine>
+</package>"#,
+        ),
+        (
+            "OPS/nav.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+<nav epub:type="toc"><ol>
+<li><a href="titlepage.xhtml#top">Title Page</a></li>
+<li><a href="chapter.xhtml#top">Readable Chapter</a></li>
+</ol></nav>
+</body></html>"#,
+        ),
+        (
+            "OPS/titlepage.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<h1 id="top">Title Page</h1>
+</body></html>"#,
+        ),
+        (
+            "OPS/chapter.xhtml",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<h1 id="top">Readable Chapter</h1><p>First readable sentence. Second readable sentence.</p>
+</body></html>"#,
+        ),
+    ];
+    for (name, content) in entries {
+        writer.start_file(name, options).expect("ZIP entry");
+        writer.write_all(content.as_bytes()).expect("ZIP content");
+    }
+    writer.finish().expect("ZIP finish").into_inner()
+}
+
 pub fn build_pdf(text: &str) -> Vec<u8> {
     let mut document = PdfDocument::with_version("1.5");
     let pages_id = document.new_object_id();

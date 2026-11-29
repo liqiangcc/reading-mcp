@@ -1,5 +1,7 @@
 # V2-4b: the plan for deleting the v1 tools
 
+> Status: Implemented in #269 and #270 (V2-4b); plan merged in #249.
+
 The default tool set has been v2 (`open`, `read`, `browse`, `outline`, `search`, `cite`,
 `source_view`) since v2-3. The nine v1 tools — `list_documents`, `list_directory`,
 `open_document`, `get_document_structure`, `get_text_units`, `search_document`,

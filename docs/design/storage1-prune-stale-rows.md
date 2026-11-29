@@ -1,5 +1,7 @@
 # STORAGE-1: prune stale open results and unreachable documents
 
+> Status: Implemented in #230 (STORAGE-1).
+
 ## The state this removes
 
 `open_results_v1` is keyed by `document_id`, but a state directory written by more than one store

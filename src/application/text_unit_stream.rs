@@ -38,14 +38,6 @@ pub enum StreamUnit<'a> {
 }
 
 impl<'a> StreamUnit<'a> {
-    /// The kind this unit is persisted as in the TextUnit store.
-    pub fn kind_str(self) -> &'static str {
-        match self {
-            Self::Paragraph(_) => "paragraph",
-            Self::Sentence(_) => "sentence",
-        }
-    }
-
     pub fn paragraph_index(self) -> usize {
         match self {
             Self::Paragraph(unit) => unit.paragraph_index,

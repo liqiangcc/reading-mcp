@@ -5,7 +5,19 @@ use super::{
     SegmentationError,
 };
 
-pub const TEXT_SEGMENTATION_VERSION: &str = "text-segmentation/v3";
+/// The shared sentence splitter's version. It is hashed into every document handle
+/// (`handle_checksum`) and into every document's ingest fingerprint
+/// (`current_ingest_fingerprint`), so a bump re-segments every stored document on its first
+/// access and makes every older handle fail closed as `stale_handle`; #283 remaps the handles
+/// whose text is provably unchanged.
+///
+/// v3 -> v4 is the deploy-time bump for #296 (`scl1`): after `。！？` and their ASCII forms the
+/// run of closing brackets and quotes belongs to the sentence that just ended (`）」`, `.”`),
+/// across a hard-wrap newline inside a paragraph, and a straight quote is classified by shape
+/// instead of by count. The same bytes segment into different sentence ranges for every media
+/// type - EPUB, HTML, Markdown, plain text and PDF alike - so every stored document re-segments
+/// and every handle minted at v3 answers `stale_handle`.
+pub const TEXT_SEGMENTATION_VERSION: &str = "text-segmentation/v4";
 pub const TEXT_UNIT_ID_VERSION: &str = "text-unit-id/v1";
 
 /// The PDF-only sentence rules layer (PDF-6g, #232): `et al.` stays inside its sentence
@@ -17,7 +29,16 @@ pub const TEXT_UNIT_ID_VERSION: &str = "text-unit-id/v1";
 /// inside PDF paragraphs, so only PDF document handles hash it into their checksum, which
 /// makes every handle minted before the rules fail closed as `stale_handle` instead of
 /// resolving to a different sentence.
-pub const PDF_SENTENCE_RULES_VERSION: &str = "pdf-sentence-rules/v1";
+///
+/// v1 -> v2 is the deploy-time bump for the D2 PDF work merged since v1: #287 (`pdg1`) counts a
+/// date once in the bibliographic guard and makes a caption over a mostly-numeric body a `table`
+/// block, #288 (`sgr1`) keeps spaced decimals, dotted numbering and reference abbreviations
+/// inside their sentence, and #292 (`pdg2`) narrows three missing-space glue rules that refused
+/// clean prose. Together they change which units a PDF has, so every PDF handle minted at v1
+/// fails closed; the bump is also in every document's ingest fingerprint, so a stored PDF
+/// re-segments on first access. EPUB and Markdown handles move only with
+/// `TEXT_SEGMENTATION_VERSION`.
+pub const PDF_SENTENCE_RULES_VERSION: &str = "pdf-sentence-rules/v2";
 
 const TEXT_UNIT_ID_DOMAIN: &[u8] = b"reading-mcp/text-unit-id/v1\0";
 
@@ -193,11 +214,6 @@ impl Document {
         let segmentation = self.try_segmentation()?;
         let normalized_document_hash = self.normalized_document_hash();
         Ok(segmentation.materialize(self, &normalized_document_hash))
-    }
-
-    pub fn text_unit_sets(&self) -> (ParagraphTextUnitSet, SentenceTextUnitSet) {
-        self.try_text_unit_sets()
-            .expect("canonical normalized block map must be valid for Sentence materialization")
     }
 }
 

@@ -1,5 +1,7 @@
 # PDF-7a: the PyMuPDF layout backend on the 121-paper corpus
 
+> Status: Measurement note (PDF-7a), merged in #238; the input to the positional-layer vs layout-backend decision.
+
 Measurement only. The question PDF-6a left open was whether line and paragraph reconstruction
 should come from **A** — a Rust positional text layer inside the default backend — or from
 **B** — the PyMuPDF layout backend (`READING_MCP_PDF_LAYOUT_PYTHON`, PyMuPDF / PyMuPDF4LLM /

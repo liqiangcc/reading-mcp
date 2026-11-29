@@ -1,5 +1,7 @@
 # Which junctions keep a PDF paragraph coarse (PDF-6e)
 
+> Status: Implemented in #242 (PDF-6e).
+
 Measurement for PDF-6a's ranked fix 2 on **whole paragraphs**, then the one narrowing it proves.
 Issue #232, follow-up to `pdf6d-guard-false-glue.md`.
 

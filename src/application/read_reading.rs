@@ -102,6 +102,9 @@ impl ReadReadingUseCase {
         &self,
         command: ReadReadingCommand,
     ) -> Result<ReadReadingResult, ReadingError> {
+        // Scratch positive control for the perf-ab noise fix (never merged): every `read`
+        // call pays a fixed 200 microsecond sleep.
+        std::thread::sleep(std::time::Duration::from_micros(200));
         if command.back > MAX_BACK {
             return Err(ReadingError::invalid(
                 "back",

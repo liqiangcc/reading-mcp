@@ -105,6 +105,10 @@ impl OpenReadingUseCase {
         let top = self.top_sections(&view, &handle).await?;
         let more_top = view.header().root_count.saturating_sub(top.len());
 
+        // Every read the response needs is done, so the open's own foreground work is no longer on
+        // the store: the bounded background warm starts here and never delays the answer.
+        self.open_document.prewarm_search_index(&opened);
+
         Ok(OpenReadingResult {
             handle: handle.to_string(),
             title: (!opened.title.is_empty()).then_some(opened.title),

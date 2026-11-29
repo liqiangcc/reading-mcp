@@ -196,6 +196,8 @@ async fn legacy_charset_chapter_resolves_navigation_fragments() {
 
 #[tokio::test]
 async fn ncx_and_xhtml_with_a_document_type_declaration_apply_their_navigation() {
+    // One chapter carries a DOCTYPE only; the other also uses `&nbsp;`, which only the external
+    // DTD subset declares. Both must resolve their fragment targets.
     let document = EpubParser::new(ArchiveLimits::default())
         .parse(resource(build_doctype_navigation_fixture()))
         .await
@@ -516,8 +518,8 @@ fn build_doctype_navigation_fixture() -> Vec<u8> {
         (
             "OPS/text/ch2.xhtml",
             r#"<?xml version="1.0" encoding="utf-8"?>
-<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
-<html xmlns="http://www.w3.org/1999/xhtml"><body><h1 id="detail">Visible Detail</h1><p>Detail one. Detail two.</p></body></html>"#,
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml"><body><h1 id="detail">Visible&nbsp;Detail</h1><p>Detail one. Detail two.</p></body></html>"#,
         ),
     ])
 }

@@ -759,37 +759,52 @@ fn fragment_index(media_type: &str, bytes: &[u8], limits: &ArchiveLimits) -> Fra
                     })
                     .collect(),
             ),
+            // XHTML 1.1 pages use named entities such as `&nbsp;` that only the external DTD
+            // subset declares; that subset is never fetched, so a strict parse reports an unknown
+            // entity. The same bytes are already read by the lenient HTML5 tokenizer when the
+            // section text is parsed, so the fragment index falls back to it instead of losing
+            // every anchor on the page. A page whose anchors cannot be read either way stays
+            // malformed.
             Err(error) => {
-                FragmentIndex::Malformed(format!("target XHTML/XML is malformed: {error}"))
+                let ids = html_fragment_ids(&source);
+                if ids.is_empty() {
+                    FragmentIndex::Malformed(format!("target XHTML/XML is malformed: {error}"))
+                } else {
+                    FragmentIndex::Resolved(ids)
+                }
             }
         };
     }
     if media_type == "text/html" {
-        let document = Html::parse_document(&source);
-        let selector = match Selector::parse("[id], a[name]") {
-            Ok(selector) => selector,
-            Err(error) => {
-                return FragmentIndex::Malformed(format!(
-                    "failed building HTML fragment selector: {error}"
-                ));
-            }
+        return match html_fragment_ids_checked(&source) {
+            Ok(ids) => FragmentIndex::Resolved(ids),
+            Err(message) => FragmentIndex::Malformed(message),
         };
-        return FragmentIndex::Resolved(
-            document
-                .select(&selector)
-                .flat_map(|element| {
-                    [element.value().attr("id"), element.value().attr("name")]
-                        .into_iter()
-                        .flatten()
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
-                .collect(),
-        );
     }
     FragmentIndex::Malformed(format!(
         "unsupported fragment-index media type {media_type:?}"
     ))
+}
+
+/// Anchor ids of an HTML document, or of XHTML that a strict XML parse rejected.
+fn html_fragment_ids(source: &str) -> HashSet<String> {
+    html_fragment_ids_checked(source).unwrap_or_default()
+}
+
+fn html_fragment_ids_checked(source: &str) -> Result<HashSet<String>, String> {
+    let document = Html::parse_document(source);
+    let selector = Selector::parse("[id], a[name]")
+        .map_err(|error| format!("failed building HTML fragment selector: {error}"))?;
+    Ok(document
+        .select(&selector)
+        .flat_map(|element| {
+            [element.value().attr("id"), element.value().attr("name")]
+                .into_iter()
+                .flatten()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect())
 }
 
 pub(crate) fn is_supported_content_media_type(media_type: &str) -> bool {
@@ -1008,6 +1023,50 @@ mod tests {
             }
             FragmentIndex::Malformed(message) => {
                 panic!("a DTD-carrying XHTML target must not be malformed: {message}")
+            }
+        }
+    }
+
+    #[test]
+    fn xhtml_whose_named_entities_come_from_the_external_dtd_still_yields_its_fragment_index() {
+        // XHTML 1.0/1.1 pages use `&nbsp;` and friends, which only the external DTD subset
+        // declares. That subset is never fetched, so the strict parse cannot see the entity; the
+        // index still has to find the anchors in the same bytes the content parser accepts.
+        let xhtml = r#"<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>Alpha three</title></head>
+  <body>
+    <h1 id="gamma">Alpha&nbsp;three</h1>
+    <p><a name="gamma-note"></a>Note.</p>
+  </body>
+</html>
+"#;
+        match fragment_index(
+            "application/xhtml+xml",
+            xhtml.as_bytes(),
+            &ArchiveLimits::default(),
+        ) {
+            FragmentIndex::Resolved(ids) => {
+                assert!(ids.contains("gamma"), "fragment ids were {ids:?}");
+                assert!(ids.contains("gamma-note"), "fragment ids were {ids:?}");
+            }
+            FragmentIndex::Malformed(message) => {
+                panic!("a page with a named entity must not be malformed: {message}")
+            }
+        }
+    }
+
+    #[test]
+    fn an_xhtml_target_without_any_readable_anchor_stays_malformed() {
+        let garbage = b"\x00\x01 not markup at all \xff";
+        match fragment_index("application/xhtml+xml", garbage, &ArchiveLimits::default()) {
+            FragmentIndex::Resolved(ids) => panic!("no anchors were expected, got {ids:?}"),
+            FragmentIndex::Malformed(message) => {
+                assert!(
+                    message.contains("malformed"),
+                    "unexpected message: {message}"
+                )
             }
         }
     }

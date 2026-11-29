@@ -123,7 +123,7 @@ impl ReadingMcpServer {
     }
 
     #[tool(
-        description = "Read in order; from is a document, section, paragraph or sentence handle, or next. One sentence per call unless max_chars or back is given; back returns an anchor. A paragraph it cannot split comes back whole, with kind=paragraph. Follow next."
+        description = "Read in order; from is a document, section, paragraph or sentence handle, or next. One sentence per call unless max_chars or back is given; back returns an anchor. A paragraph it cannot split comes back whole, with kind and degradation. Follow next."
     )]
     async fn read(
         &self,

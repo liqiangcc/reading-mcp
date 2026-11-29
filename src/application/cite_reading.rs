@@ -221,7 +221,9 @@ impl CiteReadingUseCase {
 
 /// The v1 `effective_kind` and degradation code of a paragraph handle, when sentence mode cannot
 /// split that paragraph: the paragraph is coarse, so a caller citing it is citing a whole paragraph
-/// and not a sentence. `(None, None)` for a paragraph that splits into sentences.
+/// and not a sentence. The kind is the same `whole_paragraph_kind` `read` reports for the same
+/// paragraph, so a table is `table` in both tools. `(None, None)` for a paragraph that splits into
+/// sentences.
 async fn unsplittable_paragraph(
     index: &dyn TextUnitIndex,
     document_id: &DocumentId,
@@ -240,7 +242,9 @@ async fn unsplittable_paragraph(
         .find(|coverage| coverage.paragraph_index == paragraph_index);
     match coverage {
         Some(coverage) if coverage.eligibility == SentenceEligibility::CoarseParagraphOnly => Ok((
-            Some(crate::application::text_unit_stream::PARAGRAPH_KIND),
+            Some(crate::application::text_unit_stream::whole_paragraph_kind(
+                coverage.content_class,
+            )),
             Some(coarse_degradation(coverage.content_class)),
         )),
         _ => Ok((None, None)),

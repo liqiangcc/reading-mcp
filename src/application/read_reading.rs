@@ -253,7 +253,14 @@ impl ReadReadingUseCase {
         );
 
         let anchor = self
-            .anchor(&mut walk, &view, &from, cursor_position, command.unit)
+            .anchor(
+                &mut walk,
+                &view,
+                &from,
+                cursor_position,
+                command.unit,
+                direction,
+            )
             .await?;
 
         // `back` first steps backwards in reading order, clamped at the start of the book.
@@ -308,6 +315,7 @@ impl ReadReadingUseCase {
         from: &ReadingFrom,
         cursor_position: Option<usize>,
         unit: RequestedTextUnitKind,
+        direction: TextUnitDirection,
     ) -> Result<(usize, usize), ReadingError> {
         match from {
             ReadingFrom::Cursor(cursor) => {
@@ -321,6 +329,12 @@ impl ReadReadingUseCase {
                 },
                 ReadingHandle::Section(section) => {
                     let index = self.section_index(view, walk, section).await?;
+                    // A section that carries no text must not answer with another section's text
+                    // as if it were the caller's: say so, and name the first readable section the
+                    // walk would have continued from.
+                    if walk.total(index).await? == 0 {
+                        return Err(empty_section(walk, section, index, direction).await?);
+                    }
                     Ok((index, 0))
                 }
                 ReadingHandle::Paragraph {
@@ -444,6 +458,41 @@ impl ReadReadingUseCase {
             ))
         })
     }
+}
+
+/// The `empty_section` answer of a text-less section: the requested section handle, and the first
+/// readable section the walk would have continued from — after it reading forward, before it
+/// reading backward — as `(handle, title)`, when the document has one.
+async fn empty_section(
+    walk: &mut Walk<'_>,
+    section: &SectionHandle,
+    index: usize,
+    direction: TextUnitDirection,
+) -> Result<ReadingError, ReadingError> {
+    let neighbour = match direction {
+        TextUnitDirection::Forward => walk.next_non_empty(index + 1).await?,
+        TextUnitDirection::Backward if index > 0 => walk.prev_non_empty(index - 1).await?,
+        TextUnitDirection::Backward => None,
+    };
+    let next = match neighbour {
+        Some(next) => {
+            let (section_key, title) = walk.banner(next).await?;
+            let handle = SectionHandle {
+                document: section.document.clone(),
+                section_key,
+            }
+            .to_string();
+            Some((handle, title))
+        }
+        None => None,
+    };
+    let detail = match direction {
+        TextUnitDirection::Forward => format!("section {} carries no text", section.section_key),
+        TextUnitDirection::Backward => {
+            format!("backward: section {} carries no text", section.section_key)
+        }
+    };
+    Ok(ReadingError::empty_section(detail, next))
 }
 
 /// The per-call view of a document's section streams, with the neighbour search every walk needs.

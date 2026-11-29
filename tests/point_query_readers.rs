@@ -711,28 +711,58 @@ async fn v2_read_answers_from_the_rows() {
     }
 }
 
-/// A section whose units are not stored counts as zero items, and a `back` walk crosses it without
-/// inventing an item: `topic-b` sits after `empty` in body order.
+/// A section whose units are not stored counts as zero items, and reading from one answers
+/// `empty_section` — never another section's text — with the first readable section the walk
+/// would have continued from: forward `topic-b` sits before `empty` in body order, so the
+/// forward walk ends there, and the backward walk names `topic-b`.
 #[tokio::test]
 async fn v2_read_walks_across_a_section_with_no_stored_units() {
     let stored = stored().await;
     let section = stored.section_handle("empty").await;
+    let topic_b = stored.section_handle("topic-b").await;
     let full = ReadReadingUseCase::new(Arc::clone(&stored.full), stored.units());
     let rows = ReadReadingUseCase::new(Arc::clone(&stored.rows), stored.units());
 
-    let command = ReadReadingCommand {
-        from: section.to_string(),
-        unit: RequestedTextUnitKind::Sentence,
-        max_chars: None,
-        direction: Some(TextUnitDirection::Backward),
-        back: 1,
-    };
-    let expected = full.execute(command.clone()).await.expect("full read");
-    let actual = rows.execute(command).await.expect("row read");
-    assert_eq!(actual, expected);
-    // The empty section has no item of its own, so the answer is the previous section's item.
-    assert_eq!(actual.items.len(), 2);
-    assert_eq!(actual.anchor, None);
+    for direction in [
+        Some(TextUnitDirection::Backward),
+        Some(TextUnitDirection::Forward),
+        None,
+    ] {
+        let command = ReadReadingCommand {
+            from: section.to_string(),
+            unit: RequestedTextUnitKind::Sentence,
+            max_chars: None,
+            direction,
+            back: 1,
+        };
+        let expected = full
+            .execute(command.clone())
+            .await
+            .expect_err("full read of an empty section");
+        let actual = rows
+            .execute(command)
+            .await
+            .expect_err("row read of an empty section");
+        assert_eq!(actual, expected, "{direction:?}");
+        assert_eq!(actual.code.as_str(), "empty_section", "{direction:?}");
+        match direction {
+            Some(TextUnitDirection::Backward) => {
+                // Reading backward continues before the empty section: `topic-b`.
+                let (handle, title) = actual
+                    .empty_section_next()
+                    .expect("backward empty_section names the previous readable section");
+                assert_eq!(handle, &topic_b.to_string());
+                assert_eq!(title, "Topic B");
+            }
+            _ => {
+                // `empty` is the last section in body order, so a forward walk ends there.
+                assert!(
+                    actual.empty_section_next().is_none(),
+                    "forward from the last section has no readable continuation"
+                );
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------

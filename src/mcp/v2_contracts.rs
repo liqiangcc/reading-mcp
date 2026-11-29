@@ -265,12 +265,19 @@ impl From<OutlineReadingResult> for OutlineView {
     }
 }
 
-/// The compact `search` answer: the hit count, the sections the hits live in, and the hits.
+/// The compact `search` answer: the match count, the sections the hits live in, and the hits.
+///
+/// `total` is the number of units in the document the query matches — a sentence, a paragraph no
+/// sentence belongs to, or a section title — not the size of this page: a word occurring twice
+/// reads 2, a word occurring a thousand times reads 1000, however small `limit` is.
 ///
 /// A hit is `[handle, snippet, kind]`. `handle` names the unit the match was found in and `kind`
 /// says which it is: `sentence`, `paragraph` (a list item, blockquote, code block or a paragraph
 /// that is streamed whole) or `section` (a match in the section title). `read`, `cite` and
-/// `outline` accept all three handles.
+/// `outline` accept all three handles. The hits are spread across sections: the best hit of every
+/// matching section comes first, then the second hits, so a page of ten covers up to ten sections
+/// instead of one section's whole match list. There is no cursor; a larger `limit` pages further,
+/// and every hit of a section eventually surfaces because the ordering does not depend on `limit`.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct SearchView {
     pub total: usize,

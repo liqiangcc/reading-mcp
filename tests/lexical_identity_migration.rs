@@ -36,7 +36,7 @@ async fn lexical_v4_state_is_dropped_and_search_scans_the_stored_text() {
             .search_lexical(&document.id, "current", 10)
             .await
             .expect("search the stored text");
-        assert!(!hits.is_empty());
+        assert!(!hits.hits.is_empty());
         assert_eq!(index.index_version(), "lexical-scan/v1");
     }
 

@@ -54,6 +54,10 @@ pub struct LocatedSearchHit {
 pub struct SearchDocumentResult {
     pub document_id: DocumentId,
     pub tokenizer_version: String,
+    /// The number of units the query matches in the document — a sentence, a paragraph no
+    /// sentence belongs to, or a section title — not the size of the returned page. An index
+    /// that cannot count matches reports the page size here.
+    pub total: usize,
     pub hits: Vec<LocatedSearchHit>,
 }
 
@@ -131,7 +135,7 @@ impl SearchDocumentUseCase {
             None => Arc::new(DerivedTextUnits::new(Arc::clone(&document))),
         };
 
-        let hits = if self.search_index.supports_precise_lexical_candidates() {
+        let (hits, total) = if self.search_index.supports_precise_lexical_candidates() {
             self.precise_hits(
                 &document,
                 &view,
@@ -142,19 +146,24 @@ impl SearchDocumentUseCase {
             )
             .await?
         } else {
-            self.legacy_hits(
-                &document,
-                &view,
-                query,
-                command.limit,
-                &normalized_document_hash,
-            )
-            .await?
+            let hits = self
+                .legacy_hits(
+                    &document,
+                    &view,
+                    query,
+                    command.limit,
+                    &normalized_document_hash,
+                )
+                .await?;
+            // A legacy index has no match count; the page size is the only number it can report.
+            let total = hits.len();
+            (hits, total)
         };
 
         Ok(SearchDocumentResult {
             document_id: command.document_id,
             tokenizer_version: tokenizer_version.into(),
+            total,
             hits,
         })
     }
@@ -167,15 +176,15 @@ impl SearchDocumentUseCase {
         limit: usize,
         normalized_document_hash: &NormalizedDocumentHash,
         units: &dyn TextUnitIndex,
-    ) -> Result<Vec<LocatedSearchHit>, ApplicationError> {
+    ) -> Result<(Vec<LocatedSearchHit>, usize), ApplicationError> {
         let expected_tokenizer_version = self.search_index.tokenizer_version();
         // The scan runs on the document this call already holds: one load per `search_document`.
-        let index_hits = match self
+        let scan = match self
             .search_index
             .search_lexical_in(document, normalized_document_hash, query, limit)
             .await
         {
-            Ok(hits) => hits,
+            Ok(scan) => scan,
             Err(ApplicationError::DocumentNotFound) => {
                 self.search_index.index(document).await?;
                 self.search_index
@@ -184,6 +193,8 @@ impl SearchDocumentUseCase {
             }
             Err(error) => return Err(error),
         };
+        let scan_total = scan.total;
+        let index_hits = scan.hits;
 
         let mut texts = match self.text_unit_index {
             Some(_) => SectionTexts::from_repository(document, Arc::clone(&self.repository)),
@@ -236,7 +247,7 @@ impl SearchDocumentUseCase {
                 text_locator: resolved.locator,
             });
         }
-        Ok(hits)
+        Ok((hits, scan_total))
     }
 
     async fn legacy_hits(

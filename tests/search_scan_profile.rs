@@ -159,7 +159,7 @@ async fn scan_search_phases_on_real_books() {
             for _ in 0..WARM_RUNS {
                 let start = Instant::now();
                 match index.search_lexical(&document.id, query, LIMIT).await {
-                    Ok(found) => hits = found.len(),
+                    Ok(found) => hits = found.hits.len(),
                     Err(error) => {
                         println!("| {query} | warm search error: {error} | | | | | | | | | | |");
                         failed = true;

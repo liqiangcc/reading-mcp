@@ -251,7 +251,8 @@ impl SourceViewRenderer for FileProcessIsolatedPdfSourceViewRenderer {
         })?;
         // The staged file is the worker's copy: verify it end-to-end and release
         // the heap buffer before the worker runs instead of holding two copies.
-        let expected_source_sha256 = format!("sha256:{:x}", Sha256::digest(&bytes));
+        let expected_source_sha256 =
+            format!("sha256:{}", crate::hex::hex_lower(Sha256::digest(&bytes)));
         drop(bytes);
         self.run_worker(&input_path, &expected_source_sha256, &temp, page, &options)
     }
@@ -358,7 +359,7 @@ pub fn run_file_source_view_worker_if_requested() -> Result<bool, Box<dyn std::e
     // a loud failure, not a wrong render.
     let file = fs::File::open(&input_path)?;
     let map = unsafe { memmap2::Mmap::map(&file) }?;
-    let source_sha256 = format!("sha256:{:x}", Sha256::digest(&map[..]));
+    let source_sha256 = format!("sha256:{}", crate::hex::hex_lower(Sha256::digest(&map[..])));
     // Residual window: a file modified in place between this hash and the
     // parser's lazy reads can produce one render of mixed bytes — the map holds
     // no snapshot. The next call hashes the file again and fails closed.

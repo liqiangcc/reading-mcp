@@ -28,7 +28,10 @@ async fn real_ocr_http_saved_locator_survives_server_restart() {
         let state = tempfile::tempdir().unwrap();
         let path = directory.path().join("public-F07.pdf");
         let raw = std::fs::read("tests/fixtures/scanned_pdf/pdf/F07.pdf").unwrap();
-        let raw_hash = format!("sha256:{:x}", Sha256::digest(&raw));
+        let raw_hash = format!(
+            "sha256:{}",
+            reading_mcp::hex::hex_lower(Sha256::digest(&raw))
+        );
         std::fs::write(&path, raw).unwrap();
         let mut saved: Option<(String, Value)> = None;
         for _ in 0..2 {

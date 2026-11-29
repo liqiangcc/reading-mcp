@@ -1357,7 +1357,10 @@ fn render_fixture_bytes_as_local_file() -> reading_mcp::application::ports::Rend
     renderer
         .render_local_file(
             &path,
-            &format!("sha256:{:x}", Sha256::digest(&bytes)),
+            &format!(
+                "sha256:{}",
+                reading_mcp::hex::hex_lower(Sha256::digest(&bytes))
+            ),
             MediaType("application/pdf".into()),
             1,
             test_render_options(),

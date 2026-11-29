@@ -79,7 +79,7 @@ fn units_fingerprint(paragraphs: &ParagraphTextUnitSet, sentences: &SentenceText
     for unit in &sentences.units {
         feed(&unit.id, unit.normalized_range, &unit.text);
     }
-    format!("sha256:{:x}", hasher.finalize())
+    format!("sha256:{}", reading_mcp::hex::hex_lower(hasher.finalize()))
 }
 
 async fn units_report(

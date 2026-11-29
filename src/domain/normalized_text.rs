@@ -208,7 +208,10 @@ impl Document {
                 hash_text(&mut hasher, &error);
             }
         }
-        NormalizedDocumentHash(format!("sha256:{:x}", hasher.finalize()))
+        NormalizedDocumentHash(format!(
+            "sha256:{}",
+            crate::hex::hex_lower(hasher.finalize())
+        ))
     }
 }
 

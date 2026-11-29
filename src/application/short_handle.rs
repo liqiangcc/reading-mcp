@@ -130,7 +130,7 @@ pub fn handle_checksum(
         hasher.update(PDF_SENTENCE_RULES_VERSION.as_bytes());
     }
     let digest = hasher.finalize();
-    let hex = format!("{digest:x}");
+    let hex = crate::hex::hex_lower(digest);
     hex[..HANDLE_CHECKSUM_DIGITS].to_owned()
 }
 

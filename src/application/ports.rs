@@ -497,7 +497,10 @@ pub trait SourceViewRenderer: Send + Sync {
                 path.display()
             ))
         })?;
-        let actual = format!("sha256:{:x}", sha2::Sha256::digest(&bytes));
+        let actual = format!(
+            "sha256:{}",
+            crate::hex::hex_lower(sha2::Sha256::digest(&bytes))
+        );
         if actual != expected_source_sha256 {
             return Err(ApplicationError::StaleLocator(format!(
                 "raw content hash changed from {expected_source_sha256} to {actual}"

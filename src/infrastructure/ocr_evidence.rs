@@ -60,7 +60,10 @@ impl OcrEvidenceStore for FileOcrEvidenceStore {
         envelope.extend_from_slice(identity_bytes);
         envelope.extend_from_slice(bytes);
         use sha2::{Digest, Sha256};
-        let digest = format!("sha256:{:x}", Sha256::digest(&envelope));
+        let digest = format!(
+            "sha256:{}",
+            crate::hex::hex_lower(Sha256::digest(&envelope))
+        );
         let target = self.path(&digest);
         tokio::fs::create_dir_all(&self.root)
             .await
@@ -138,7 +141,7 @@ impl OcrEvidenceStore for FileOcrEvidenceStore {
         match tokio::fs::read(path).await {
             Ok(blob) => {
                 use sha2::{Digest, Sha256};
-                if format!("sha256:{:x}", Sha256::digest(&blob)) != digest {
+                if format!("sha256:{}", crate::hex::hex_lower(Sha256::digest(&blob))) != digest {
                     return Err(ApplicationError::CacheFailed(
                         "evidence digest mismatch".into(),
                     ));
@@ -265,7 +268,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = FileOcrEvidenceStore::new(directory.path());
         let blob = b"unsupported evidence envelope";
-        let digest = format!("sha256:{:x}", Sha256::digest(blob));
+        let digest = format!("sha256:{}", crate::hex::hex_lower(Sha256::digest(blob)));
         tokio::fs::write(store.path(&digest), blob).await.unwrap();
         assert_eq!(
             store.get(&digest).await.unwrap_err(),

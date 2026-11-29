@@ -223,6 +223,9 @@ mod release_hardening;
 #[path = "release_http.rs"]
 mod release_http;
 
+#[path = "search_han_fold.rs"]
+mod search_han_fold;
+
 #[path = "search_index_compatibility.rs"]
 mod search_index_compatibility;
 

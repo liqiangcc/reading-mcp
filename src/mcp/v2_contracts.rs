@@ -426,11 +426,19 @@ fn hint(error: &ReadingError) -> String {
 }
 
 /// An `empty_section` hint says the asked-for section has no text and points at the first readable
-/// section the walk would have continued from — the exact next section the answer also names.
+/// section the walk would have continued from — the exact section the answer also names: after it
+/// reading forward, before it reading backward.
 fn empty_section_hint(error: &ReadingError) -> String {
-    match error.empty_section_next() {
-        Some((_, title)) => format!("请求的节没有文本内容，请从下一可读节《{title}》继续阅读。"),
-        None => "请求的节没有文本内容，且其后没有可读的节。".to_owned(),
+    let backward = error.detail.starts_with("backward:");
+    match (error.empty_section_next(), backward) {
+        (Some((_, title)), false) => {
+            format!("请求的节没有文本内容，请从下一可读节《{title}》继续阅读。")
+        }
+        (Some((_, title)), true) => {
+            format!("请求的节没有文本内容，请从向前相邻的可读节《{title}》继续阅读。")
+        }
+        (None, false) => "请求的节没有文本内容，且其后没有可读的节。".to_owned(),
+        (None, true) => "请求的节没有文本内容，且其前没有可读的节。".to_owned(),
     }
 }
 
@@ -1119,6 +1127,14 @@ mod tests {
         assert_eq!(
             compact(&ErrorView::new(&terminal, None)),
             r#"{"error":"empty_section","hint":"请求的节没有文本内容，且其后没有可读的节。"}"#
+        );
+        let backward = ReadingError::empty_section(
+            "backward: section 0 carries no text",
+            Some(("d3~9f2c.s0".into(), "First Chapter".into())),
+        );
+        assert!(
+            compact(&ErrorView::new(&backward, None)).contains("向前相邻的可读节《First Chapter》"),
+            "a backward walk names the readable section before the empty one"
         );
     }
 

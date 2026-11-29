@@ -225,6 +225,18 @@ pub(crate) fn reconcile_epub_structure(
         });
     }
 
+    // A spine document without any heading (or whose in-page `<title>` is absent) reaches
+    // reconciliation with the raw `epub:<entry_path>` source URI as its title, because the HTML
+    // parser's last fallback is the document source. That is a locator, not a title: it leaks into
+    // every outline row and citation for the page. A non-empty navigation label has already
+    // overwritten it above, so what is left here genuinely has no author-supplied title; the entry
+    // file stem is the least wrong human-readable name for it.
+    for flat in &mut flat_sections {
+        if flat.section().title == format!("epub:{}", flat.entry_path) {
+            flat.section_mut().title = entry_file_stem(&flat.entry_path);
+        }
+    }
+
     diagnose_navigation_source_order(
         &navigation_nodes,
         &navigation_targets,
@@ -341,6 +353,21 @@ pub(crate) fn reconcile_epub_structure(
             sections,
             diagnostics,
         },
+    }
+}
+
+/// The file stem of an archive entry path (`OPS/Text/part0002.xhtml` → `part0002`); the full
+/// entry path when the stem is empty, so the fallback title is never blank.
+fn entry_file_stem(entry_path: &str) -> String {
+    let file_name = entry_path.rsplit('/').next().unwrap_or(entry_path);
+    let stem = file_name
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(file_name);
+    if stem.is_empty() {
+        entry_path.to_string()
+    } else {
+        stem.to_string()
     }
 }
 

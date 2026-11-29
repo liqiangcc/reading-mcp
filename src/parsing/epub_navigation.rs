@@ -514,10 +514,27 @@ fn parse_ncx_children(parent: Node<'_, '_>) -> Vec<RawNavigationNode> {
 }
 
 fn normalized_node_text(node: Node<'_, '_>) -> String {
+    // An image-only navigation entry has no text nodes at all, so its label would be empty and
+    // the section would fall back to a path-shaped title. The `alt` text is the label the author
+    // wrote for exactly that case, so it is read in document order beside the text nodes.
     node.descendants()
-        .filter(|descendant| descendant.is_text())
-        .filter_map(|descendant| descendant.text())
-        .flat_map(str::split_whitespace)
+        .filter_map(|descendant| {
+            if descendant.is_text() {
+                descendant.text().map(str::to_string)
+            } else if descendant.is_element()
+                && descendant.tag_name().name().eq_ignore_ascii_case("img")
+            {
+                descendant.attribute("alt").map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .flat_map(|value| {
+            value
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1139,6 +1156,43 @@ mod tests {
         let error = parse_ncx(NCX_WITH_DOCTYPE, &limits)
             .expect_err("a four-node limit must refuse this nav map");
         assert!(error.contains("nodes limit"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn an_image_only_nav_entry_uses_its_alt_text_as_the_label() {
+        let nav = r#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+  <body>
+    <nav epub:type="toc">
+      <ol>
+        <li><a href="text/cover.xhtml"><img src="images/cover.png" alt="Cover  Plate"/></a></li>
+        <li><a href="text/alpha01.xhtml"><img src="images/missing.png"/></a></li>
+      </ol>
+    </nav>
+  </body>
+</html>
+"#;
+        let nodes = parse_epub_nav(nav, &ArchiveLimits::default()).expect("nav must parse");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].label, "Cover Plate");
+        // Negative case: an image without `alt` contributes nothing and the label stays empty.
+        assert_eq!(nodes[1].label, "");
+    }
+
+    #[test]
+    fn an_image_alt_in_an_ncx_label_joins_the_text_nodes() {
+        let ncx = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap>
+    <navPoint id="np1" playOrder="1">
+      <navLabel><text>Alpha <img src="images/dot.png" alt="illustrated"/> one</text></navLabel>
+      <content src="text/alpha01.xhtml"/>
+    </navPoint>
+  </navMap>
+</ncx>
+"#;
+        let nodes = parse_ncx(ncx, &ArchiveLimits::default()).expect("NCX must parse");
+        assert_eq!(nodes[0].label, "Alpha illustrated one");
     }
 
     #[test]

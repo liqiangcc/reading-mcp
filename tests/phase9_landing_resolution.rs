@@ -7,12 +7,11 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use super::keyed_index;
 use async_trait::async_trait;
+use keyed_index::KeyedTextUnitIndex;
 use lopdf::content::{Content, Operation};
 use lopdf::{Document as PdfDocument, Object, Stream, dictionary, text_string};
-#[path = "support/keyed_index.rs"]
-mod keyed_index;
-use keyed_index::KeyedTextUnitIndex;
 
 use reading_mcp::application::get_text_units::RequestedTextUnitKind;
 use reading_mcp::application::open_document::{OpenDocumentCommand, OpenDocumentUseCase};

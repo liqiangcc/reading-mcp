@@ -7,8 +7,7 @@
 //! unbounded listing, and that the forest's levels are the v1 ones (Root 1, One 2, Deep 3, Two 2,
 //! Second 1).
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use std::collections::HashSet;
 

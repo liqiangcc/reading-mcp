@@ -1,7 +1,6 @@
 //! Stale-handle proof remaps after a simulated extraction deploy.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use serde_json::json;
 use v2_mcp::{

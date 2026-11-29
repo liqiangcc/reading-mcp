@@ -8,8 +8,7 @@
 //! which reads the same stored row `get_context` did) and compares the same six results the same
 //! way. The six direct-store tests of the v1 file never touched a tool and stay there unchanged.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use std::io::{Cursor, Write};
 use std::path::Path;

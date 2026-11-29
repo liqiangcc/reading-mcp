@@ -8,9 +8,12 @@ Three modes:
   fresh state directory. Per id, round and side the outcome class, open seconds, peak RSS
   (VmHWM right after the open answers), and the sha256 of the extracted text (sequential v2
   `read` batches, 1.5M char budget) are recorded as JSONL.
-- `readpath`: on one runner, interleaved the same way: 1,000 one-item `read` calls and 50
-  `search` calls on a large EPUB, plus `source_view` on 20 pages of a generated text PDF,
-  three rounds base/head. Per-call latencies are recorded as JSONL.
+- `readpath`: on one runner, interleaved at chunk granularity: inside every round both
+  sides' sessions stay open and alternate chunks of the 1,000 one-item `read` calls, the
+  50 `search` calls on a large EPUB, and the `source_view` calls on 20 pages of a
+  generated text PDF, so a multi-second interference burst covers the same number of
+  chunks on both sides instead of one side's whole round. Per-call latencies are
+  recorded as JSONL.
 - `analyze`: merge the shard and read-path results and compute the gates. `--phase initial`
   reads run1 only and says which jobs must be rechecked; `--phase final` reads run1 and run2,
   judges every metric on its recheck run when its feeding job was rerun, writes the Markdown
@@ -26,8 +29,8 @@ the same runner - and the id's ratio is the median of its round ratios; the metr
 the median (resp. p95) of those per-id ratios. For the read path, each round contributes one
 ratio - head's p50 (resp. p95) of the call latencies in that round divided by base's - and the
 metric's value is the median of those per-round ratios. All latencies of one side and round
-come from one server process; base and head passes of one round run back to back on the same
-runner.
+come from one server process; base and head passes of one round alternate in chunks back
+to back on the same runner.
 
 Helpers come from `scripts/pdf-probe.py` (imported, never edited). This script never builds
 anything.
@@ -51,8 +54,11 @@ OPEN_TIMEOUT_S = 120.0
 TEXT_BUDGET_CHARS = 1500000
 PER_DOCUMENT_MINUTES = 4.5
 READ_CALLS = 1000
-SEARCH_CALLS = 50
-SOURCE_VIEW_PAGES = 20
+# Search and source_view run enough calls that the p95 of one round does not hinge on one
+# or two outlier calls: at 50/20 calls the p95 interpolates the top two or three values,
+# which is what kept false-alarming on identical binaries.
+SEARCH_CALLS = 150
+SOURCE_VIEW_PAGES = 100
 BAR_PCT = 5.0
 FAILURE_OUTCOMES = {"parse_failed", "timeout", "oom_killed", "unreadable", "too_large",
                     "ocr_required", "download_failed"}
@@ -358,7 +364,7 @@ def corpus_mode(args) -> int:
 # --------------------------------------------------------------------------------------------
 
 def derive_queries(server: PROBE.Server, document_handle: str, cache_path: str) -> list[str]:
-    """50 deterministic search queries: 45 tokens sampled from the book, 5 nonsense strings.
+    """SEARCH_CALLS deterministic search queries: real tokens sampled from the book, 5 nonsense strings.
 
     Derived once per job with the base binary and cached in `cache_path`, so base and head run
     the identical query list in every round.
@@ -379,11 +385,12 @@ def derive_queries(server: PROBE.Server, document_handle: str, cache_path: str) 
                 cjk.append(run[:2])
             run = ""
     cjk = sorted(set(cjk))
-    tokens = latin if len(latin) >= 45 else cjk
-    if len(tokens) < 45:
+    real = SEARCH_CALLS - 5
+    tokens = latin if len(latin) >= real else cjk
+    if len(tokens) < real:
         tokens = (latin + cjk) or ["the"]
-    step = max(1, len(tokens) // 45)
-    queries = [tokens[i] for i in range(0, len(tokens), step)][:45]
+    step = max(1, len(tokens) // real)
+    queries = [tokens[i] for i in range(0, len(tokens), step)][:real]
     queries += ["xqzjvqq", "zzqwxjv", "qqqvwxz", "jxvqzww", "wqzxjvq"]
     queries = queries[:SEARCH_CALLS]
     with open(cache_path, "w", encoding="utf-8") as handle:
@@ -391,89 +398,175 @@ def derive_queries(server: PROBE.Server, document_handle: str, cache_path: str) 
     return queries
 
 
-def bench_epub(binary: str, epub: str, state_dir: str, queries_cache: str) -> dict:
-    """Open the EPUB once, then time 1,000 one-item reads and 50 searches in that session."""
-    result: dict = {"epub_open_s": None, "read_ms": [], "search_ms": [], "error": None,
-                    "queries": None}
-    server = start_server(binary, state_dir, epub)
-    try:
-        server.initialize()
-        began = time.perf_counter()
-        open_result = server.tool("open", {"source": epub}, timeout=OPEN_TIMEOUT_S * 3)
-        result["epub_open_s"] = round(time.perf_counter() - began, 3)
-        document_id = PROBE.document_handle(PROBE.payload(open_result) or {})
-        if document_id is None:
-            result["error"] = "open returned no document handle"
-            return result
-        queries = derive_queries(server, document_id, queries_cache)
-        result["queries"] = len(queries)
+class EpubSession:
+    """One server process with the EPUB open: open seconds, the document handle and the
+    cursor state for a chunked sequential read plus chunked searches.
 
-        from_handle = document_id
-        seen: set[str] = set()
-        for _ in range(READ_CALLS):
+    Reads are chunked so the base and head sessions can alternate inside one round instead
+    of running 1,000 calls back to back: a multi-second interference burst (a concurrent
+    job starting, a frequency shift) then covers the same number of chunks on both sides
+    instead of one side's whole round, which is what made the per-round p50/p95 ratios
+    false-alarm beyond +5% on identical binaries.
+    """
+
+    def __init__(self, binary: str, epub: str, state_dir: str, queries_cache: str) -> None:
+        self.error: str | None = None
+        self.read_ms: list[float] = []
+        self.search_ms: list[float] = []
+        self.epub_open_s: float | None = None
+        self.queries: list[str] = []
+        self.search_index = 0
+        self.read_done = False
+        self.server = start_server(binary, state_dir, epub)
+        try:
+            self.server.initialize()
+            began = time.perf_counter()
+            open_result = self.server.tool("open", {"source": epub},
+                                           timeout=OPEN_TIMEOUT_S * 3)
+            self.epub_open_s = round(time.perf_counter() - began, 3)
+            self.document_id = PROBE.document_handle(PROBE.payload(open_result) or {})
+            if self.document_id is None:
+                self.error = "open returned no document handle"
+                self.read_done = True
+                return
+            self.queries = derive_queries(self.server, self.document_id, queries_cache)
+        except PROBE.ProbeError as exc:
+            self.error = str(exc)[:300]
+            self.document_id = None
+            self.read_done = True
+        self.from_handle = self.document_id
+        self.seen: set[str] = set()
+
+    def read_chunk(self, count: int) -> None:
+        """Time up to `count` sequential one-item reads, continuing the session cursor."""
+        if self.read_done or self.error or not self.document_id:
+            return
+        for _ in range(count):
             began = time.perf_counter()
             try:
-                data = PROBE.read_batch(server, from_handle, max_chars=None)
+                data = PROBE.read_batch(self.server, self.from_handle, max_chars=None)
             except PROBE.ProbeError as exc:
-                result["error"] = f"read: {str(exc)[:200]}"
-                break
-            result["read_ms"].append(round((time.perf_counter() - began) * 1000.0, 3))
+                self.error = f"read: {str(exc)[:200]}"
+                self.read_done = True
+                return
+            self.read_ms.append(round((time.perf_counter() - began) * 1000.0, 3))
             next_handle = data.get("next")
-            if not isinstance(next_handle, str) or next_handle in seen:
-                break
-            seen.add(next_handle)
-            from_handle = next_handle
+            if not isinstance(next_handle, str) or next_handle in self.seen:
+                self.read_done = True
+                return
+            self.seen.add(next_handle)
+            self.from_handle = next_handle
+            if len(self.read_ms) >= READ_CALLS:
+                self.read_done = True
+                return
 
-        for query in queries:
+    def search_chunk(self, count: int) -> None:
+        """Time up to `count` searches, continuing the session's position in the query list."""
+        if self.error or not self.document_id:
+            return
+        while count > 0 and self.search_index < len(self.queries):
+            query = self.queries[self.search_index]
             began = time.perf_counter()
             try:
-                server.tool("search", {"doc": document_id, "query": query, "limit": 10})
+                self.server.tool("search", {"doc": self.document_id, "query": query,
+                                            "limit": 10})
             except PROBE.ProbeError as exc:
-                result["error"] = f"search: {str(exc)[:200]}"
-                break
-            result["search_ms"].append(round((time.perf_counter() - began) * 1000.0, 3))
-    except PROBE.ProbeError as exc:
-        result["error"] = str(exc)[:300]
-    finally:
-        server.close(grace=15.0)
-    return result
+                self.error = f"search: {str(exc)[:200]}"
+                return
+            self.search_ms.append(round((time.perf_counter() - began) * 1000.0, 3))
+            self.search_index += 1
+            count -= 1
+
+    def close(self) -> None:
+        self.server.close(grace=15.0)
 
 
-def bench_source_view(binary: str, pdf: str, state_dir: str) -> dict:
-    """Open the generated text PDF and time `source_view` on 20 evenly spaced pages."""
-    result: dict = {"pdf_open_s": None, "view_ms": [], "pages": 0, "error": None}
-    server = start_server(binary, state_dir, pdf)
-    try:
-        server.initialize()
-        began = time.perf_counter()
-        open_result = server.tool("open", {"source": pdf}, timeout=OPEN_TIMEOUT_S * 3)
-        result["pdf_open_s"] = round(time.perf_counter() - began, 3)
-        document_id = PROBE.document_handle(PROBE.payload(open_result) or {})
-        if document_id is None:
-            result["error"] = "open returned no document handle"
-            return result
-        sections = PROBE.read_sections(server, document_id)
-        handles = [section["section_id"] for section in sections]
-        result["pages"] = len(handles)
-        if not handles:
-            result["error"] = "no sections"
-            return result
-        count = min(SOURCE_VIEW_PAGES, len(handles))
-        step = max(1, len(handles) // count)
-        picked = [handles[i] for i in range(0, len(handles), step)][:count]
-        for handle in picked:
+class ViewSession:
+    """One server process with the generated text PDF open, for chunked `source_view` calls."""
+
+    def __init__(self, binary: str, pdf: str, state_dir: str) -> None:
+        self.error: str | None = None
+        self.view_ms: list[float] = []
+        self.pdf_open_s: float | None = None
+        self.pages = 0
+        self.view_index = 0
+        self.picked: list[str] = []
+        self.server = start_server(binary, state_dir, pdf)
+        try:
+            self.server.initialize()
+            began = time.perf_counter()
+            open_result = self.server.tool("open", {"source": pdf},
+                                           timeout=OPEN_TIMEOUT_S * 3)
+            self.pdf_open_s = round(time.perf_counter() - began, 3)
+            document_id = PROBE.document_handle(PROBE.payload(open_result) or {})
+            if document_id is None:
+                self.error = "open returned no document handle"
+                return
+            sections = PROBE.read_sections(self.server, document_id)
+            handles = [section["section_id"] for section in sections]
+            self.pages = len(handles)
+            if not handles:
+                self.error = "no sections"
+                return
+            count = min(SOURCE_VIEW_PAGES, len(handles))
+            step = max(1, len(handles) // count)
+            self.picked = [handles[i] for i in range(0, len(handles), step)][:count]
+        except PROBE.ProbeError as exc:
+            self.error = str(exc)[:300]
+
+    def view_chunk(self, count: int) -> None:
+        """Time up to `count` source_view calls, continuing the session's page list."""
+        if self.error:
+            return
+        while count > 0 and self.view_index < len(self.picked):
             began = time.perf_counter()
             try:
-                server.tool("source_view", {"at": handle}, timeout=120.0)
+                self.server.tool("source_view", {"at": self.picked[self.view_index]},
+                                 timeout=120.0)
             except PROBE.ProbeError as exc:
-                result["error"] = f"source_view: {str(exc)[:200]}"
-                break
-            result["view_ms"].append(round((time.perf_counter() - began) * 1000.0, 3))
-    except PROBE.ProbeError as exc:
-        result["error"] = str(exc)[:300]
-    finally:
-        server.close(grace=15.0)
-    return result
+                self.error = f"source_view: {str(exc)[:200]}"
+                return
+            self.view_ms.append(round((time.perf_counter() - began) * 1000.0, 3))
+            self.view_index += 1
+            count -= 1
+
+    def close(self) -> None:
+        self.server.close(grace=15.0)
+
+
+def interleave_chunks(sessions: dict[str, object], method: str, total: int) -> None:
+    """Alternate `method` chunks between the base and head sessions until both finish.
+
+    The chunk size is the geometric sharing unit: both sides see the same interference
+    pattern within a round, so the per-round latency ratio measures the binary difference
+    instead of which side happened to run during a noisy ten seconds.
+    """
+    chunk = max(1, math.ceil(total / 5))
+    field = {"read_chunk": "read_ms", "search_chunk": "search_ms",
+             "view_chunk": "view_ms"}[method]
+    todo = dict(sessions)
+    pair_index = 0
+    while todo:
+        # Alternate which side leads a chunk pair, so a first-in-pair advantage cancels
+        # instead of biasing one side in every round.
+        order = list(todo)
+        if pair_index % 2 == 1:
+            order.reverse()
+        for side in order:
+            if side not in todo:
+                continue
+            session = todo[side]
+            getattr(session, method)(chunk)
+            done = len(getattr(session, field)) >= total or session.error
+            if method == "read_chunk":
+                done = done or session.read_done
+            elif method == "search_chunk":
+                done = done or session.search_index >= len(session.queries)
+            else:
+                done = done or session.view_index >= len(session.picked)
+            if done:
+                del todo[side]
+        pair_index += 1
 
 
 def readpath_mode(args) -> int:
@@ -481,24 +574,36 @@ def readpath_mode(args) -> int:
     os.makedirs(args.work_dir, exist_ok=True)
     queries_cache = os.path.join(args.work_dir, "queries.json")
     for round_index in range(1, args.rounds + 1):
-        for side, binary in (("base", args.base_bin), ("head", args.head_bin)):
-            epub = bench_epub(binary, args.epub,
-                              os.path.join(args.state_root, f"epub-r{round_index}-{side}"),
-                              queries_cache)
-            views = bench_source_view(binary, args.pdf,
-                                      os.path.join(args.state_root,
-                                                   f"pdf-r{round_index}-{side}"))
+        epubs = {side: EpubSession(binary, args.epub,
+                                   os.path.join(args.state_root,
+                                                f"epub-r{round_index}-{side}"),
+                                   queries_cache)
+                 for side, binary in (("base", args.base_bin), ("head", args.head_bin))}
+        views = {side: ViewSession(binary, args.pdf,
+                                   os.path.join(args.state_root,
+                                                f"pdf-r{round_index}-{side}"))
+                 for side, binary in (("base", args.base_bin), ("head", args.head_bin))}
+        try:
+            interleave_chunks(epubs, "read_chunk", READ_CALLS)
+            interleave_chunks(epubs, "search_chunk", SEARCH_CALLS)
+            interleave_chunks(views, "view_chunk", SOURCE_VIEW_PAGES)
+        finally:
+            for session in list(epubs.values()) + list(views.values()):
+                session.close()
+        for side in ("base", "head"):
+            epub = epubs[side]
+            view = views[side]
             record = {
                 "kind": "readpath", "run": args.run_tag, "round": round_index, "side": side,
-                "epub_open_s": epub["epub_open_s"], "read_ms": epub["read_ms"],
-                "search_ms": epub["search_ms"], "epub_error": epub["error"],
-                "pdf_open_s": views["pdf_open_s"], "view_ms": views["view_ms"],
-                "pdf_pages": views["pages"], "pdf_error": views["error"],
+                "epub_open_s": epub.epub_open_s, "read_ms": epub.read_ms,
+                "search_ms": epub.search_ms, "epub_error": epub.error,
+                "pdf_open_s": view.pdf_open_s, "view_ms": view.view_ms,
+                "pdf_pages": view.pages, "pdf_error": view.error,
             }
             append_jsonl(args.out, record)
-            print(f"r{round_index} {side:4s} epub_open={epub['epub_open_s']}s "
-                  f"reads={len(epub['read_ms'])} searches={len(epub['search_ms'])} "
-                  f"views={len(views['view_ms'])}", flush=True)
+            print(f"r{round_index} {side:4s} epub_open={epub.epub_open_s}s "
+                  f"reads={len(epub.read_ms)} searches={len(epub.search_ms)} "
+                  f"views={len(view.view_ms)}", flush=True)
     shutil.rmtree(args.state_root, ignore_errors=True)
     return 0
 

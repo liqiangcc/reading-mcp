@@ -5,8 +5,7 @@
 //! is those two use cases behind one tool: no `path` lists the documents under the roots, a `path`
 //! lists that directory's `[name, kind, size]` entries.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use std::path::Path;
 

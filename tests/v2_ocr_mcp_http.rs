@@ -8,8 +8,7 @@
 //!
 //! Gated exactly like the v1 file: `#[ignore = "requires pinned hosted OCR dependencies"]`.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use std::time::Duration;
 

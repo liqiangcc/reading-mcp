@@ -9,8 +9,7 @@
 //! and the pages must rebuild the full sequence exactly — same handles, same texts, same order.
 //! The char-offset stream fields are v1 response fields with no v2 name (§2.1 item 3).
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use serde_json::json;
 

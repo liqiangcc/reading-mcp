@@ -6,8 +6,7 @@
 //! `doc.norm`, `doc.ndh` and `doc.seg`. The second test is the normalized-hash slice: the same
 //! bytes keep the identity across opens, changed bytes move it.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use reading_mcp::domain::{
     NORMALIZATION_VERSION, NORMALIZED_DOCUMENT_HASH_VERSION, TEXT_SEGMENTATION_VERSION,

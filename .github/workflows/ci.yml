@@ -60,6 +60,12 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Test registry
+        shell: bash
+        # `autotests = false`: a `tests/*.rs` file registered in no test target would never
+        # run, so the registry is checked before the suite is built.
+        run: python3 scripts/check-test-registry.py
+
       - name: Test
         id: test
         shell: bash

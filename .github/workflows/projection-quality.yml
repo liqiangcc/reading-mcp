@@ -58,7 +58,7 @@ jobs:
         env:
           READING_MCP_PDF_LAYOUT_PYTHON: ${{ steps.python.outputs.python-path }}
           READING_MCP_PROJECTION_REPORT: ${{ runner.temp }}/projection-report.json
-        run: cargo test --locked --test projection_boundary_engine -- --ignored --nocapture
+        run: cargo test --locked --test it -- "projection_boundary_engine::" --ignored --nocapture
       - name: Scorer unit tests
         run: python -m unittest tests/projection_quality/test_projection_quality.py
       - name: Frozen Issue 89 thresholds gate

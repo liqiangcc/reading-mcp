@@ -142,30 +142,34 @@ jobs:
           READING_MCP_PDF_LAYOUT_PYTHON: ${{ steps.python.outputs.python-path }}
           READING_MCP_OCR_BOUNDARY_REPORT: ${{ runner.temp }}/ocr-first-probe/rust-canonical-boundaries.json
           READING_MCP_MIXED_ORDER_DIR: ${{ runner.temp }}/ocr-first-probe/supplementary-mixed-order
-        run: cargo test --locked --test ocr_real_engine --test ocr_boundary_engine -- --ignored --nocapture
+        run: |
+          # The integration tests are one binary (`tests/it.rs`); a module prefix picks the files.
+          for engine_module in ocr_real_engine ocr_boundary_engine; do
+            cargo test --locked --test it -- "$engine_module::" --ignored --nocapture
+          done
       - name: Actual MCP stdio and HTTP with required OCR isolation (hosted root only)
         env:
           READING_MCP_PDF_LAYOUT_PYTHON: ${{ steps.python.outputs.python-path }}
           READING_MCP_MIXED_ORDER_DIR: ${{ runner.temp }}/ocr-first-probe/supplementary-mixed-order
         run: |
           benchmark_test=frozen_four_page_cold_and_restarted_warm_open_budgets
-          for mcp_target in v2_ocr_mcp_stdio v2_ocr_mcp_http; do
-            mcp_test=$(cargo test --locked --test "$mcp_target" --no-run --message-format=json | jq -sr --arg target "$mcp_target" '[.[] | select(.reason == "compiler-artifact" and .target.name == $target and .profile.test) | .executable][0]')
-            test -x "$mcp_test"
-            sudo env READING_MCP_PDF_LAYOUT_PYTHON="$READING_MCP_PDF_LAYOUT_PYTHON" READING_MCP_MIXED_ORDER_DIR="$READING_MCP_MIXED_ORDER_DIR" "$mcp_test" --ignored --nocapture --skip "$benchmark_test"
-            if [ "$mcp_target" = v2_ocr_mcp_stdio ]; then
+          mcp_test=$(cargo test --locked --test it --no-run --message-format=json | jq -sr '[.[] | select(.reason == "compiler-artifact" and .target.name == "it" and .profile.test) | .executable][0]')
+          test -x "$mcp_test"
+          for mcp_module in v2_ocr_mcp_stdio v2_ocr_mcp_http; do
+            sudo env READING_MCP_PDF_LAYOUT_PYTHON="$READING_MCP_PDF_LAYOUT_PYTHON" READING_MCP_MIXED_ORDER_DIR="$READING_MCP_MIXED_ORDER_DIR" "$mcp_test" "$mcp_module::" --ignored --nocapture --skip "$benchmark_test"
+            if [ "$mcp_module" = v2_ocr_mcp_stdio ]; then
               # Measure the single-service 45s/5s profile without other tests
               # starting independent servers. Dedicated queue/race tests remain.
-              sudo env READING_MCP_PDF_LAYOUT_PYTHON="$READING_MCP_PDF_LAYOUT_PYTHON" "$mcp_test" --ignored --nocapture --exact "$benchmark_test"
+              sudo env READING_MCP_PDF_LAYOUT_PYTHON="$READING_MCP_PDF_LAYOUT_PYTHON" "$mcp_test" --ignored --nocapture --exact "$mcp_module::$benchmark_test"
             fi
           done
       - name: Rust OCR systemd launch and cancellation integration (hosted root only)
         env:
           READING_MCP_PDF_LAYOUT_PYTHON: ${{ steps.python.outputs.python-path }}
         run: |
-          sandbox_test=$(cargo test --locked --test ocr_sandbox_runtime --no-run --message-format=json | jq -sr '[.[] | select(.reason == "compiler-artifact" and .target.name == "ocr_sandbox_runtime" and .profile.test) | .executable][0]')
+          sandbox_test=$(cargo test --locked --test it --no-run --message-format=json | jq -sr '[.[] | select(.reason == "compiler-artifact" and .target.name == "it" and .profile.test) | .executable][0]')
           test -x "$sandbox_test"
-          sudo env READING_MCP_PDF_LAYOUT_PYTHON="$READING_MCP_PDF_LAYOUT_PYTHON" "$sandbox_test" --ignored --nocapture
+          sudo env READING_MCP_PDF_LAYOUT_PYTHON="$READING_MCP_PDF_LAYOUT_PYTHON" "$sandbox_test" ocr_sandbox_runtime:: --ignored --nocapture
           sandbox_unit_test=$(cargo test --locked --lib --no-run --message-format=json | jq -sr '[.[] | select(.reason == "compiler-artifact" and .target.kind == ["lib"] and .profile.test) | .executable][0]')
           test -x "$sandbox_unit_test"
           sudo "$sandbox_unit_test" parsing::ocr_systemd::tests:: --ignored --nocapture

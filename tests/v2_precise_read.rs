@@ -6,8 +6,7 @@
 //! one item per page, followed until the paragraph is rebuilt exactly. A budget below the first
 //! item answers `too_long` with a retry at the item's own char count, which is also exercised.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use serde_json::json;
 

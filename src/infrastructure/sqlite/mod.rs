@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::lexical::{
     LexicalQuery, ParagraphPrefilters, candidate_kind_order, fold_lower, fold_lower_offsets,
-    score_lowered_with_phrase,
+    score_with_query, width_fold,
 };
 use super::observability::{
     DocumentDecodePhases, emit_document_decode_miss, emit_scan_prewarm, emit_scan_prewarm_start,
@@ -121,6 +121,13 @@ struct ScanSectionText {
     /// Whether `lowered` keeps `text`'s byte offsets, so a slice of the text can be answered by the
     /// same slice of `lowered` instead of folding it again.
     aligned: bool,
+    /// The byte offsets of every width-folded character in `text`, when the width fold is the only
+    /// reason `lowered` is unaligned. Width folding is the only transformation in `fold_lower`
+    /// that changes a character's UTF-8 width (three bytes to one), so a slice's byte range in
+    /// `text` maps to its range in `lowered` by counting these positions. `None` when another
+    /// transformation changed a width too (a lowercasing expansion), when the text never needed
+    /// the map, or when it is aligned anyway.
+    width_positions: Option<Vec<usize>>,
 }
 
 enum LoweredSectionText {
@@ -132,7 +139,23 @@ enum LoweredSectionText {
 
 impl ScanSectionText {
     fn new(text: String) -> Self {
+        let positions: Vec<usize> = text
+            .char_indices()
+            .filter(|(_, ch)| width_fold(*ch).is_some())
+            .map(|(offset, _)| offset)
+            .collect();
         let (lowered, aligned) = fold_lower_offsets(&text);
+        // The map is exact only when width folding is the one width-changing transformation that
+        // applied: every width-folded character shrinks three bytes to one, and nothing else may
+        // have changed a width.
+        let width_positions = if !aligned
+            && !positions.is_empty()
+            && lowered.len() + positions.len() * 2 == text.len()
+        {
+            Some(positions)
+        } else {
+            None
+        };
         let lowered = match lowered {
             Cow::Borrowed(_) => LoweredSectionText::Borrowed,
             Cow::Owned(lowered) => LoweredSectionText::Owned(Arc::from(lowered)),
@@ -141,6 +164,7 @@ impl ScanSectionText {
             text: Arc::from(text),
             lowered,
             aligned,
+            width_positions,
         }
     }
 
@@ -150,14 +174,30 @@ impl ScanSectionText {
             // The whole section folds to itself, so every slice of it does too.
             LoweredSectionText::Borrowed => Cow::Borrowed(slice),
             LoweredSectionText::Owned(lowered) => {
+                // The slice always comes from `self.text`, so the pointer difference is its byte
+                // offset; a slice from anywhere else falls through to the fold below.
+                let offset = (slice.as_ptr() as usize).wrapping_sub(self.text.as_ptr() as usize);
+                let inside = offset
+                    .checked_add(slice.len())
+                    .is_some_and(|end| end <= self.text.len());
                 if self.aligned {
-                    // The slice always comes from `self.text`, so the pointer difference is its byte
-                    // offset; a slice from anywhere else falls through to the fold below.
-                    let offset =
-                        (slice.as_ptr() as usize).wrapping_sub(self.text.as_ptr() as usize);
                     if let Some(slice_lowered) = lowered
                         .get(offset..)
                         .and_then(|rest| rest.get(..slice.len()))
+                    {
+                        return Cow::Borrowed(slice_lowered);
+                    }
+                } else if inside && let Some(positions) = &self.width_positions {
+                    // Every width-folded character shrank three bytes to one, so the folded range
+                    // is the original range minus two bytes per width-folded character inside it.
+                    let before = positions.partition_point(|&position| position < offset);
+                    let within =
+                        positions.partition_point(|&position| position < offset + slice.len());
+                    let folded_offset = offset - before * 2;
+                    let folded_len = slice.len() - (within - before) * 2;
+                    if let Some(slice_lowered) = lowered
+                        .get(folded_offset..)
+                        .and_then(|rest| rest.get(..folded_len))
                     {
                         return Cow::Borrowed(slice_lowered);
                     }
@@ -3906,13 +3946,7 @@ fn unit_score(
         MatchMode::Relaxed => {
             let matched = query.relaxed_count(text, lowered);
             if matched > 0 {
-                Some(score_lowered_with_phrase(
-                    lowered,
-                    &query.raw_lowered,
-                    kind,
-                    matched,
-                    None,
-                ))
+                Some(score_with_query(query, lowered, kind, matched, None))
             } else {
                 None
             }
@@ -3930,9 +3964,9 @@ fn strict_score(
     if !query.strict_match(text, lowered) {
         return None;
     }
-    Some(score_lowered_with_phrase(
+    Some(score_with_query(
+        query,
         lowered,
-        &query.raw_lowered,
         kind,
         query.token_count(),
         strict_phrase_known(query),
@@ -3950,9 +3984,9 @@ fn unit_score_after_all_prefilter(
     if query.all_cjk() {
         // Every token is a CJK char or an adjacent CJK pair, which `tokenize` emits from the lowered
         // text itself, so the prefilter that passed is exactly `strict_match`.
-        return Some(score_lowered_with_phrase(
+        return Some(score_with_query(
+            query,
             lowered,
-            &query.raw_lowered,
             kind,
             query.token_count(),
             strict_phrase_known(query),
@@ -5493,13 +5527,19 @@ fn old_stream_positions(
 }
 
 fn target_at(layout: &SectionLayout, original_start: usize) -> Option<(RemapKind, usize, usize)> {
-    // Both layouts are stored in ascending order. A span that begins exactly at a sentence boundary
-    // maps to that sentence; every other span deliberately coarsens to its containing paragraph.
-    if let Ok(index) = layout
+    // Both layouts are stored in ascending order. The caller passes the first content character of
+    // the proven match, so the sentence that holds that character is the closest a reader can
+    // resume to the old unit's start, even when the boundary moved (a numbering or a leading
+    // closer that joined another sentence). Only a start no single sentence contains coarsens to
+    // its containing paragraph.
+    let index = layout
         .sentences
         .binary_search_by_key(&original_start, |sentence| sentence.start)
+        .unwrap_or_else(|insert| insert.saturating_sub(1));
+    if let Some(sentence) = layout.sentences.get(index)
+        && original_start >= sentence.start
+        && original_start < sentence.end
     {
-        let sentence = &layout.sentences[index];
         return Some((
             RemapKind::Sentence,
             sentence.paragraph_index,
@@ -5515,6 +5555,17 @@ fn target_at(layout: &SectionLayout, original_start: usize) -> Option<(RemapKind
         return None;
     }
     Some((RemapKind::Paragraph, paragraph.paragraph_index, 0))
+}
+
+/// The byte count of the non-alphanumeric prefix of one stripped needle. Whitespace is already
+/// stripped, so a leading closer (`）`), a numbering (`2.`) or a quote is punctuation and does not
+/// decide where the old unit's own text begins: the first alphanumeric character does. A needle
+/// without any alphanumeric character keeps the proven start itself.
+fn leading_punctuation_bytes(stripped: &str) -> usize {
+    stripped
+        .char_indices()
+        .find(|(_, ch)| ch.is_alphanumeric())
+        .map_or(0, |(byte, _)| byte)
 }
 
 /// Builds every provable remap from the rows still in the store to the replacement segmentation.
@@ -5664,7 +5715,8 @@ fn build_handle_remaps(
                 if count != 1 {
                     continue;
                 }
-                let Some(original_start) = proof.original_at_byte(first_match) else {
+                let content_byte = first_match + leading_punctuation_bytes(&needle.stripped);
+                let Some(original_start) = proof.original_at_byte(content_byte) else {
                     continue;
                 };
                 let Some((target_kind, target_paragraph, target_sentence)) =
@@ -9288,6 +9340,36 @@ fn telemetry_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn width_mapped_slices_match_the_fold() {
+        // Every slice of a width-folded text must answer the fold of the slice, byte ranges
+        // translated by the width positions.
+        let text = ScanSectionText::new(
+            "他讲ＭｙＳＱＬ索引，１９７０年开始了。halfwidth mix ＡＢＣ end".to_string(),
+        );
+        assert!(
+            text.width_positions.is_some(),
+            "a width-folded text carries the position map"
+        );
+        let chars: Vec<(usize, char)> = text.text().char_indices().collect();
+        for (start_index, (start_byte, _)) in chars.iter().enumerate() {
+            for (end_byte, _) in chars.iter().skip(start_index + 1) {
+                let slice = &text.text()[*start_byte..*end_byte];
+                assert_eq!(
+                    text.lowered_slice(slice).as_ref(),
+                    fold_lower(slice).as_ref(),
+                    "slice {start_byte}..{end_byte}"
+                );
+            }
+        }
+        // A slice that is not part of the section still answers the fold.
+        let foreign = "ＸＹＺ foreign";
+        assert_eq!(
+            text.lowered_slice(foreign).as_ref(),
+            fold_lower(foreign).as_ref()
+        );
+    }
+
     use super::*;
 
     /// The fast unit scan — cache, threads and pruning — must return exactly the units of the plain

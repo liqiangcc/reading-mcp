@@ -236,6 +236,10 @@ pub struct LexicalSearchHit {
 pub struct LexicalScanResult {
     pub hits: Vec<LexicalSearchHit>,
     pub total: usize,
+    /// Whether the strict all-token pass matched nothing and these hits are the relaxed any-token
+    /// ranking: some query tokens never matched. The fallback is all-or-nothing, so one flag
+    /// describes the whole result.
+    pub relaxed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

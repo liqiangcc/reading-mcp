@@ -106,13 +106,39 @@ impl<'a> ResolvedEncoding<'a> {
 
     /// Decode one string operand, through the CMap table when it answers the run.
     fn write_text(&self, bytes: &[u8], text: &mut String) -> Result<()> {
+        let start = text.len();
         if let Some(table) = &self.table
             && table.decode_into(bytes, text)
         {
+            scrub_controls(text, start);
             return Ok(());
         }
-        self.encoding.write_to_string(bytes, text)
+        self.encoding.write_to_string(bytes, text)?;
+        scrub_controls(text, start);
+        Ok(())
     }
+}
+
+/// A `/ToUnicode` CMap can name U+0000 for a glyph, and lopdf writes the NUL through: one
+/// corpus document maps its period glyph that way in two Type0 fonts, and its text carried
+/// 7,760 U+0000.  A control character is not text - it breaks tokenisation, the lexical index
+/// and JSON round-trips - so every C0 control that is not a text whitespace character becomes
+/// a space, which keeps the word boundary the glyph stood at.
+fn scrub_controls(text: &mut String, start: usize) {
+    if !text[start..].chars().any(forbidden_control) {
+        return;
+    }
+    let scrubbed: String = text[start..]
+        .chars()
+        .map(|c| if forbidden_control(c) { ' ' } else { c })
+        .collect();
+    text.truncate(start);
+    text.push_str(&scrubbed);
+}
+
+fn forbidden_control(c: char) -> bool {
+    matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}')
+        && !matches!(c, '\t' | '\n' | '\r' | '\u{b}' | '\u{c}')
 }
 
 impl<'a> FontEncodings<'a> {
@@ -540,7 +566,7 @@ mod tests {
             .map(|code| (code, vec![0x20 + (code as u16 % 90)]))
             .collect::<BTreeMap<u8, Vec<u16>>>();
         with_cmap_encoding(&full, |encoding| {
-            let table = CodeTable::build(encoding).expect("a one-byte CMap has a table");
+            let table = CodeTable::build(&encoding).expect("a one-byte CMap has a table");
             for bytes in [&b"abc"[..], &[0, 1, 2, 255][..], &b""[..], &[32][..]] {
                 let mut lopdf_text = String::new();
                 encoding
@@ -559,7 +585,7 @@ mod tests {
         // nothing of the run is left in the output.
         let partial = BTreeMap::from([(65_u8, vec![0x41_u16])]);
         with_cmap_encoding(&partial, |encoding| {
-            let table = CodeTable::build(encoding).expect("a one-byte CMap has a table");
+            let table = CodeTable::build(&encoding).expect("a one-byte CMap has a table");
             let mut text = String::from("before ");
             assert!(!table.decode_into(&[65, 66], &mut text));
             assert_eq!(text, "before ");
@@ -570,7 +596,10 @@ mod tests {
 
     /// Run `check` over the encoding of a font whose only encoding source is a
     /// `/ToUnicode` stream holding `entries`.
-    fn with_cmap_encoding(entries: &BTreeMap<u8, Vec<u16>>, check: impl FnOnce(&Encoding<'_>)) {
+    fn with_cmap_encoding<R>(
+        entries: &BTreeMap<u8, Vec<u16>>,
+        check: impl FnOnce(Encoding<'_>) -> R,
+    ) -> R {
         let mut document = LopdfDocument::with_version("1.5");
         let cmap = crate::parsing::pdf_text_repair::build_to_unicode_cmap(entries);
         let stream = document.add_object(lopdf::Stream::new(Dictionary::new(), cmap));
@@ -579,7 +608,114 @@ mod tests {
         font.set("Subtype", Object::Name(b"Type1".to_vec()));
         font.set("ToUnicode", Object::Reference(stream));
         let encoding = font.get_font_encoding(&document).expect("the CMap parses");
-        check(&encoding);
+        check(encoding)
+    }
+
+    /// The `/ToUnicode` CMap of a synthetic Type0/Identity-H font: code 1 names U+0000, the
+    /// way the broken corpus CMap names its period glyph, and the others name real text.
+    const TYPE0_CMAP: &[u8] = b"/CIDInit /ProcSet findresource begin\n\
+        12 dict begin\n\
+        begincmap\n\
+        /CMapName /Adobe-Identity-UCS def\n\
+        /CMapType 2 def\n\
+        1 begincodespacerange\n\
+        <0000> <FFFF>\n\
+        endcodespacerange\n\
+        6 beginbfchar\n\
+        <0001> <0000>\n\
+        <0002> <0032>\n\
+        <0003> <0009>\n\
+        <0004> <000A>\n\
+        <0005> <0020>\n\
+        <0006> <0041>\n\
+        endbfchar\n\
+        endcmap\n\
+        CMapName currentdict /CMap defineresource pop\n\
+        end\n\
+        end\n";
+
+    /// Run `check` over the encoding of a synthetic Type0/Identity-H font whose `/ToUnicode`
+    /// CMap is `cmap`.
+    fn with_type0_encoding<R>(cmap: &[u8], check: impl FnOnce(Encoding<'_>) -> R) -> R {
+        let mut document = LopdfDocument::with_version("1.5");
+        let stream = document.add_object(lopdf::Stream::new(Dictionary::new(), cmap.to_vec()));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        font.set("BaseFont", Object::Name(b"FixtureCJK".to_vec()));
+        font.set("Encoding", Object::Name(b"Identity-H".to_vec()));
+        font.set("ToUnicode", Object::Reference(stream));
+        let encoding = font.get_font_encoding(&document).expect("the CMap parses");
+        check(encoding)
+    }
+
+    /// The text `collect_text` decodes `operands` to, through `encoding`.
+    fn text_of(encoding: &ResolvedEncoding<'_>, operands: Vec<Object>) -> String {
+        let mut text = String::new();
+        let mut whitespace_tail = false;
+        collect_text(&mut text, encoding, &operands, &mut whitespace_tail)
+            .expect("the text decodes");
+        text
+    }
+
+    /// The text of one `TJ` string of the synthetic Type0 font.
+    fn type0_text(bytes: &[u8]) -> String {
+        with_type0_encoding(TYPE0_CMAP, |encoding| {
+            let resolved = ResolvedEncoding {
+                table: CodeTable::build(&encoding),
+                encoding,
+            };
+            text_of(
+                &resolved,
+                tj(vec![Object::String(
+                    bytes.to_vec(),
+                    lopdf::StringFormat::Literal,
+                )]),
+            )
+        })
+    }
+
+    /// The text of one `TJ` string of a one-byte `/ToUnicode` font, decoded through the
+    /// `CodeTable` shortcut.
+    fn cmap_text(entries: &BTreeMap<u8, Vec<u16>>, bytes: &[u8]) -> String {
+        with_cmap_encoding(entries, |encoding| {
+            let resolved = ResolvedEncoding {
+                table: CodeTable::build(&encoding),
+                encoding,
+            };
+            text_of(
+                &resolved,
+                tj(vec![Object::String(
+                    bytes.to_vec(),
+                    lopdf::StringFormat::Literal,
+                )]),
+            )
+        })
+    }
+
+    /// One corpus document's Type0 fonts map their period glyph to `<0000>` and lopdf writes
+    /// the NUL through; at the decode point it has to become a space.
+    #[test]
+    fn a_type0_code_that_maps_to_u_0000_becomes_a_space() {
+        let text = type0_text(&[0, 1, 0, 2, 0, 1, 0, 2, 0, 1]);
+        assert_eq!(text, " 2 2  ");
+        assert!(!text.contains('\u{0}'));
+    }
+
+    /// The same rule through the one-byte `CodeTable` shortcut, which answers the run before
+    /// lopdf is asked.
+    #[test]
+    fn a_cmap_table_code_that_maps_to_u_0000_becomes_a_space() {
+        let entries = BTreeMap::from([(65_u8, vec![0x41_u16]), (66_u8, vec![0x0000_u16])]);
+        let text = cmap_text(&entries, b"AB");
+        assert_eq!(text, "A  ");
+        assert!(!text.contains('\u{0}'));
+    }
+
+    /// A tab and a newline are text whitespace, not control characters to scrub.
+    #[test]
+    fn a_tab_and_a_newline_are_kept() {
+        assert_eq!(type0_text(&[0, 3, 0, 6, 0, 4, 0, 6]), "\tA\nA ");
     }
 
     #[test]

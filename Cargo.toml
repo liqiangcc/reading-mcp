@@ -4,6 +4,10 @@ version = "0.4.11"
 edition = "2024"
 description = "Document and book reading context infrastructure for MCP"
 license = "MIT"
+# One binary for the integration tests instead of one per `tests/*.rs` file: every file links the
+# whole crate, and the linking is most of the test build. `tests/it.rs` registers them, and
+# `scripts/check-test-registry.py` fails the build when a new file is registered nowhere.
+autotests = false
 
 [lib]
 name = "reading_mcp"
@@ -42,6 +46,42 @@ zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 encoding_rs = "0.8"
 flate2 = { version = "1", default-features = false }
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+
+# The integration tests: `tests/it.rs` holds a `#[path]` module declaration per test file.
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+# The four files that set a process environment variable. A variable is process-global, and the tests
+# of one binary run in parallel threads, so each of these keeps a binary of its own. So does
+# `chunked_ingest_store`, further down, for `READING_MCP_INGEST_CHUNK_SECTIONS`.
+[[test]]
+name = "search_prewarm_cap"
+path = "tests/search_prewarm_cap.rs"
+
+[[test]]
+name = "search_prewarm_knob"
+path = "tests/search_prewarm_knob.rs"
+
+[[test]]
+name = "search_prewarm_off"
+path = "tests/search_prewarm_off.rs"
+
+[[test]]
+name = "search_scan_cache_cap"
+path = "tests/search_scan_cache_cap.rs"
+
+# One test of the process-wide `SEGMENTATION_BUILDS` counter: it measures the delta of a counter every
+# other test increments as well, so it keeps a binary of its own.
+[[test]]
+name = "epub_open_segmentation_once"
+path = "tests/epub_open_segmentation_once.rs"
+
+# Sets a process environment variable (`READING_MCP_INGEST_CHUNK_SECTIONS`), on the same terms as the
+# four above.
+[[test]]
+name = "chunked_ingest_store"
+path = "tests/chunked_ingest_store.rs"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

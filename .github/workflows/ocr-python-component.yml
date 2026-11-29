@@ -167,21 +167,21 @@ jobs:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@v2
       - name: Compile actual private-runtime Rust integration on hosted runner
-        run: cargo test --locked --test ocr_private_runtime --no-run --message-format=json > "$RUNNER_TEMP/ocr-private-rust-build.jsonl"
+        run: cargo test --locked --test it --no-run --message-format=json > "$RUNNER_TEMP/ocr-private-rust-build.jsonl"
       - name: Rust parser publication with verified private runtime and no host interpreter
         run: |
           set -euo pipefail
-          test_binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "ocr_private_runtime" and .executable != null) | .executable' "$RUNNER_TEMP/ocr-private-rust-build.jsonl")
+          test_binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "it" and .executable != null) | .executable' "$RUNNER_TEMP/ocr-private-rust-build.jsonl")
           test -x "$test_binary"
-          sudo env OCR_TEST_VERIFIED_ROOT="$RUNNER_TEMP/verified-ocr-runtime" OCR_TEST_ARCHIVE_REPORT="$RUNNER_TEMP/ocr-private-archive-smoke.json" OCR_TEST_RUNTIME_MANIFEST="$RUNNER_TEMP/ocr-private-package/runtime-manifest.json" "$test_binary" --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/ocr-private-rust-test.log"
+          sudo env OCR_TEST_VERIFIED_ROOT="$RUNNER_TEMP/verified-ocr-runtime" OCR_TEST_ARCHIVE_REPORT="$RUNNER_TEMP/ocr-private-archive-smoke.json" OCR_TEST_RUNTIME_MANIFEST="$RUNNER_TEMP/ocr-private-package/runtime-manifest.json" "$test_binary" ocr_private_runtime:: --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/ocr-private-rust-test.log"
       - name: Compile the v2 private-runtime Rust integration on hosted runner
-        run: cargo test --locked --test v2_ocr_private_mcp --no-run --message-format=json > "$RUNNER_TEMP/ocr-private-rust-v2-build.jsonl"
+        run: cargo test --locked --test it --no-run --message-format=json > "$RUNNER_TEMP/ocr-private-rust-v2-build.jsonl"
       - name: Rust v2 tools publication with verified private runtime and no host interpreter
         run: |
           set -euo pipefail
-          test_binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "v2_ocr_private_mcp" and .executable != null) | .executable' "$RUNNER_TEMP/ocr-private-rust-v2-build.jsonl")
+          test_binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "it" and .executable != null) | .executable' "$RUNNER_TEMP/ocr-private-rust-v2-build.jsonl")
           test -x "$test_binary"
-          sudo env OCR_TEST_VERIFIED_ROOT="$RUNNER_TEMP/verified-ocr-runtime" OCR_TEST_ARCHIVE_REPORT="$RUNNER_TEMP/ocr-private-archive-smoke.json" OCR_TEST_RUNTIME_MANIFEST="$RUNNER_TEMP/ocr-private-package/runtime-manifest.json" "$test_binary" --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/ocr-private-rust-v2-test.log"
+          sudo env OCR_TEST_VERIFIED_ROOT="$RUNNER_TEMP/verified-ocr-runtime" OCR_TEST_ARCHIVE_REPORT="$RUNNER_TEMP/ocr-private-archive-smoke.json" OCR_TEST_RUNTIME_MANIFEST="$RUNNER_TEMP/ocr-private-package/runtime-manifest.json" "$test_binary" v2_ocr_private_mcp:: --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/ocr-private-rust-v2-test.log"
       - name: Capture native import backtrace in the same private root on failure
         if: failure() && (steps.initial_private_smoke.conclusion == 'failure' || steps.archive_smoke.conclusion == 'failure')
         env:

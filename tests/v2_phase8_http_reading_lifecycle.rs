@@ -16,8 +16,7 @@
 //! (§2.1 item 3). Every locator they carried is asserted through `cite`, and every sequence
 //! through the v2 handles.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use serde_json::json;
 

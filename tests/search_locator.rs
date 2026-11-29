@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-#[path = "support/keyed_index.rs"]
-mod keyed_index;
+use super::keyed_index;
 use keyed_index::KeyedTextUnitIndex;
 
 use reading_mcp::application::get_text_units::RequestedTextUnitKind;

@@ -1,5 +1,4 @@
-#[path = "support/keyed_index.rs"]
-mod keyed_index;
+use super::keyed_index;
 use keyed_index::KeyedTextUnitIndex;
 
 use reading_mcp::application::cite_reading::CiteReadingUseCase;

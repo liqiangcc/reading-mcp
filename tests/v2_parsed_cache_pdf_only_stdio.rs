@@ -5,8 +5,7 @@
 //! `media_type` field is the v2 `format`. The cache directories and the reopen equality are the
 //! same storage assertions as v1.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use serde_json::json;
 

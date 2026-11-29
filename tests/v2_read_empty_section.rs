@@ -4,8 +4,7 @@
 //! and carries a `retry` that repeats the call from it. Reading on from the document handle still
 //! skips the empty section in reading order, unchanged.
 
-#[path = "support/v2_mcp.rs"]
-mod v2_mcp;
+use super::v2_mcp;
 
 use serde_json::json;
 

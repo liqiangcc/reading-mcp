@@ -82,7 +82,8 @@ async fn the_knob_off_disables_the_warm_and_changes_no_hit() {
         let plain = index
             .search_lexical_with_options(&document.id, query, 10, ScanOptions::plain())
             .await
-            .unwrap_or_else(|error| panic!("plain search {query:?}: {error}"));
+            .unwrap_or_else(|error| panic!("plain search {query:?}: {error}"))
+            .hits;
         assert_eq!(plain, on, "the fast scan differs for {query:?}");
     }
 
@@ -100,6 +101,7 @@ async fn production_hits(
         .search_lexical_with_options(&document.id, query, 10, ScanOptions::production())
         .await
         .unwrap_or_else(|error| panic!("production search {query:?}: {error}"))
+        .hits
 }
 
 fn sections_with_text(document: &Document) -> usize {

@@ -4,19 +4,20 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::lexical::{
-    LEXICAL_SEARCH_INDEX_VERSION, LexicalQuery, MAX_SNIPPET_CHARS, compare_hits, fold_lower,
-    match_snippet, score_lowered, text_unit_location,
+    LEXICAL_SEARCH_INDEX_VERSION, LexicalQuery, MAX_SNIPPET_CHARS, diversity_permutation,
+    fold_lower, match_snippet, score_lowered, text_unit_location,
 };
 use super::sqlite::{
     MatchMode, ScanOptions, ScannedUnitHit, SqliteDocumentRepository, SqliteTextUnitIndex,
 };
 use crate::application::get_text_units::EffectiveTextUnitKind;
 use crate::application::ports::{
-    ApplicationError, DocumentRepository, LEXICAL_TOKENIZER_VERSION, LexicalSearchHit,
-    OwnedStreamUnit, SearchHit, SearchHitKind, SearchIndex, TextUnitIndex,
+    ApplicationError, DocumentRepository, LEXICAL_TOKENIZER_VERSION, LexicalScanResult,
+    LexicalSearchHit, OwnedStreamUnit, SearchHit, SearchHitKind, SearchIndex, TextUnitIndex,
 };
 use crate::domain::{
-    Document, DocumentId, DocumentSegmentation, NormalizedDocumentHash, Section, TextLocator,
+    Document, DocumentId, DocumentSegmentation, NormalizedDocumentHash, Section, SectionId,
+    TextLocator,
 };
 
 /// The most folded titles the memo holds; a fuller map is dropped rather than grown without a bound.
@@ -84,7 +85,10 @@ impl SqliteSearchIndex {
             .await
     }
 
-    /// One strict or relaxed pass: the section title hits and the paragraph and sentence hits.
+    /// One strict or relaxed pass: the section title hits and the paragraph and sentence hits,
+    /// diversity-ordered and truncated, plus the count of retrievable matching units. The count
+    /// comes from the scan alone and the title matches are added here, because the scan counts
+    /// only the units whose text it scanned.
     #[allow(clippy::too_many_arguments)]
     async fn scan_pass(
         &self,
@@ -95,8 +99,8 @@ impl SqliteSearchIndex {
         mode: MatchMode,
         limit: usize,
         options: ScanOptions,
-    ) -> Result<Vec<LexicalSearchHit>, ApplicationError> {
-        let mut hits = Vec::new();
+    ) -> Result<(Vec<LexicalSearchHit>, usize), ApplicationError> {
+        let mut titles = Vec::new();
         for section in &document.root_sections {
             collect_section_hits(
                 document,
@@ -105,12 +109,12 @@ impl SqliteSearchIndex {
                 raw_query,
                 query,
                 mode,
-                &mut hits,
+                &mut titles,
                 &mut |title| self.folded_title(title),
             );
         }
 
-        let Some((section_ids, scanned)) = self
+        let Some((section_ids, scanned, matches)) = self
             .units
             .scan_lexical(
                 &document.id,
@@ -125,53 +129,116 @@ impl SqliteSearchIndex {
             return Err(ApplicationError::DocumentNotFound);
         };
 
-        for ScannedUnitHit {
+        // The scan's hits and the title hits share one ordering — score, kind, section id, unit
+        // start — which is exactly the order `compare_hits` gives the converted hits, so the
+        // merged order is the sorted order the diversity permutation expects. Conversion is lazy:
+        // a unit hit is read from the store only when it survives the truncation.
+        let titles_len = titles.len();
+        let mut pending: Vec<PendingHit> = scanned
+            .into_iter()
+            .map(|hit| {
+                let section_id = section_ids[hit.section].clone();
+                PendingHit {
+                    score: hit.score,
+                    kind: hit.kind,
+                    start: hit.start,
+                    section_id,
+                    payload: PendingPayload::Unit(hit),
+                }
+            })
+            .collect();
+        for title in titles {
+            pending.push(PendingHit {
+                score: title.score,
+                kind: title.candidate_kind,
+                start: title
+                    .text_locator
+                    .normalized_range
+                    .map(|range| range.start())
+                    .unwrap_or_default(),
+                section_id: title.section_id.clone(),
+                payload: PendingPayload::Title(Box::new(title)),
+            });
+        }
+        // The scan already returns its hits in this exact order, so the sort only merges the rare
+        // title hits in; without them the input order already is the sorted order.
+        if titles_len > 0 {
+            pending.sort_by(compare_pending);
+        }
+
+        // The best hit per section first, then the second hits: a page of `limit` covers up to
+        // `limit` sections instead of one section's whole match list. Truncating after this
+        // reordering is why the scan keeps up to `limit` hits per section rather than overall.
+        let order = diversity_permutation(&pending, |hit| &hit.section_id);
+        let mut slots: Vec<Option<PendingPayload>> =
+            pending.into_iter().map(|hit| Some(hit.payload)).collect();
+        let mut hits = Vec::new();
+        for index in order.into_iter().take(limit) {
+            match slots[index].take().expect("a pending hit is taken once") {
+                PendingPayload::Title(title) => hits.push(*title),
+                PendingPayload::Unit(hit) => {
+                    hits.push(
+                        self.unit_hit(document, &section_ids, raw_query, hit)
+                            .await?,
+                    );
+                }
+            }
+        }
+        Ok((hits, matches + titles_len))
+    }
+
+    /// The converted hit of one scanned unit: its stored text, snippet and canonical locator.
+    async fn unit_hit(
+        &self,
+        document: &Document,
+        section_ids: &[SectionId],
+        raw_query: &str,
+        hit: ScannedUnitHit,
+    ) -> Result<LexicalSearchHit, ApplicationError> {
+        let ScannedUnitHit {
             section,
             kind,
             paragraph_index,
             sentence_index,
             score,
             ..
-        } in scanned
-        {
-            let section_id = section_ids[section].clone();
-            let found = document.find_section(&section_id).ok_or_else(|| {
+        } = hit;
+        let section_id = section_ids[section].clone();
+        let found = document.find_section(&section_id).ok_or_else(|| {
+            ApplicationError::IndexFailed(format!(
+                "search hit section {} is missing from the canonical document",
+                section_id.0
+            ))
+        })?;
+        let (unit_kind, wanted_sentence) = match kind {
+            SearchHitKind::Paragraph => (EffectiveTextUnitKind::Paragraph, None),
+            SearchHitKind::Sentence => (EffectiveTextUnitKind::Sentence, sentence_index),
+            SearchHitKind::Section => {
+                return Err(ApplicationError::IndexFailed(
+                    "a lexical scan must not report a section unit".into(),
+                ));
+            }
+        };
+        let unit = self
+            .units
+            .section_unit(
+                &document.id,
+                &section_id,
+                unit_kind,
+                paragraph_index,
+                wanted_sentence,
+            )
+            .await?
+            .ok_or_else(|| {
                 ApplicationError::IndexFailed(format!(
-                    "search hit section {} is missing from the canonical document",
+                    "search unit {paragraph_index}{} of section {} is not stored",
+                    wanted_sentence
+                        .map(|sentence| format!("#sentence:{sentence}"))
+                        .unwrap_or_default(),
                     section_id.0
                 ))
             })?;
-            let (unit_kind, wanted_sentence) = match kind {
-                SearchHitKind::Paragraph => (EffectiveTextUnitKind::Paragraph, None),
-                SearchHitKind::Sentence => (EffectiveTextUnitKind::Sentence, sentence_index),
-                SearchHitKind::Section => {
-                    return Err(ApplicationError::IndexFailed(
-                        "a lexical scan must not report a section unit".into(),
-                    ));
-                }
-            };
-            let unit = self
-                .units
-                .section_unit(
-                    &document.id,
-                    &section_id,
-                    unit_kind,
-                    paragraph_index,
-                    wanted_sentence,
-                )
-                .await?
-                .ok_or_else(|| {
-                    ApplicationError::IndexFailed(format!(
-                        "search unit {paragraph_index}{} of section {} is not stored",
-                        wanted_sentence
-                            .map(|sentence| format!("#sentence:{sentence}"))
-                            .unwrap_or_default(),
-                        section_id.0
-                    ))
-                })?;
-            hits.push(unit_hit(document, found, unit, raw_query, score));
-        }
-        Ok(hits)
+        Ok(convert_unit_hit(document, found, unit, raw_query, score))
     }
 }
 
@@ -245,7 +312,37 @@ fn collect_section_hits(
     }
 }
 
-fn unit_hit(
+/// One hit waiting for the diversity ordering: a scanned unit not yet converted (so the store read
+/// and the snippet happen only for hits that make the page) or an already-built section title hit.
+enum PendingPayload {
+    Unit(ScannedUnitHit),
+    // Boxed: a title hit is rare and large, while a scanned unit is small and numerous.
+    Title(Box<LexicalSearchHit>),
+}
+
+struct PendingHit {
+    score: f32,
+    kind: SearchHitKind,
+    start: usize,
+    section_id: SectionId,
+    payload: PendingPayload,
+}
+
+/// The total order `compare_hits` gives the converted hits: score, then kind, then section id,
+/// then the start of the unit.
+fn compare_pending(left: &PendingHit, right: &PendingHit) -> std::cmp::Ordering {
+    right
+        .score
+        .total_cmp(&left.score)
+        .then_with(|| {
+            super::lexical::candidate_kind_order(left.kind)
+                .cmp(&super::lexical::candidate_kind_order(right.kind))
+        })
+        .then_with(|| left.section_id.0.cmp(&right.section_id.0))
+        .then_with(|| left.start.cmp(&right.start))
+}
+
+fn convert_unit_hit(
     document: &Document,
     section: &Section,
     unit: OwnedStreamUnit,
@@ -331,6 +428,7 @@ impl SearchIndex for SqliteSearchIndex {
         Ok(self
             .search_lexical(document_id, query, limit)
             .await?
+            .hits
             .into_iter()
             .map(|hit| SearchHit {
                 section_id: hit.section_id,
@@ -348,7 +446,7 @@ impl SearchIndex for SqliteSearchIndex {
         document_id: &DocumentId,
         query: &str,
         limit: usize,
-    ) -> Result<Vec<LexicalSearchHit>, ApplicationError> {
+    ) -> Result<LexicalScanResult, ApplicationError> {
         self.search_lexical_with_options(document_id, query, limit, ScanOptions::production())
             .await
     }
@@ -359,7 +457,7 @@ impl SearchIndex for SqliteSearchIndex {
         normalized_document_hash: &NormalizedDocumentHash,
         query: &str,
         limit: usize,
-    ) -> Result<Vec<LexicalSearchHit>, ApplicationError> {
+    ) -> Result<LexicalScanResult, ApplicationError> {
         self.search_lexical_in_with_options(
             document,
             normalized_document_hash,
@@ -424,14 +522,17 @@ impl SqliteSearchIndex {
         query: &str,
         limit: usize,
         options: ScanOptions,
-    ) -> Result<Vec<LexicalSearchHit>, ApplicationError> {
+    ) -> Result<LexicalScanResult, ApplicationError> {
         if query.trim().is_empty() {
             return Err(ApplicationError::InvalidRequest(
                 "search query must not be empty".into(),
             ));
         }
         if limit == 0 {
-            return Ok(vec![]);
+            return Ok(LexicalScanResult {
+                hits: vec![],
+                total: 0,
+            });
         }
         // A caller that has no document in hand (a standalone index, a test) loads it here, light:
         // the scan reads section ids and titles and takes the text from `section_text_v3`.
@@ -461,14 +562,17 @@ impl SqliteSearchIndex {
         query: &str,
         limit: usize,
         options: ScanOptions,
-    ) -> Result<Vec<LexicalSearchHit>, ApplicationError> {
+    ) -> Result<LexicalScanResult, ApplicationError> {
         if query.trim().is_empty() {
             return Err(ApplicationError::InvalidRequest(
                 "search query must not be empty".into(),
             ));
         }
         if limit == 0 {
-            return Ok(vec![]);
+            return Ok(LexicalScanResult {
+                hits: vec![],
+                total: 0,
+            });
         }
         let Some(lexical) = LexicalQuery::new(query) else {
             return Err(ApplicationError::InvalidRequest(
@@ -477,7 +581,7 @@ impl SqliteSearchIndex {
         };
         let lexical = Arc::new(lexical);
 
-        let mut hits = self
+        let mut result = self
             .scan_pass(
                 document,
                 normalized_document_hash,
@@ -490,8 +594,8 @@ impl SqliteSearchIndex {
             .await?;
         // Strict all-token matching is authoritative. Only a zero-hit multi-token query falls back to
         // the any-token ranking; single-token queries never relax.
-        if hits.is_empty() && lexical.token_count() > 1 {
-            hits = self
+        if result.0.is_empty() && lexical.token_count() > 1 {
+            result = self
                 .scan_pass(
                     document,
                     normalized_document_hash,
@@ -503,8 +607,11 @@ impl SqliteSearchIndex {
                 )
                 .await?;
         }
-        hits.sort_by(compare_hits);
-        hits.truncate(limit);
-        Ok(hits)
+        // The hits are already diversity-ordered and truncated inside the pass, in the same total
+        // order `compare_hits` would give them round by round.
+        Ok(LexicalScanResult {
+            hits: result.0,
+            total: result.1,
+        })
     }
 }

@@ -1,6 +1,6 @@
-//! Differential test for the fast lexical scan: the text cache, the parallel section scan and the
-//! score-bound pruning must return exactly the hits of the plain scan — no cache, one thread, no
-//! pruning — as whole result vectors.
+//! Differential test for the fast lexical scan: the text cache and the parallel section scan must
+//! return exactly the hits and the match count of the plain scan — no cache, one thread — as whole
+//! result vectors.
 
 use reading_mcp::application::ports::{DocumentRepository, Parser, RetrievedResource, SearchIndex};
 use reading_mcp::domain::{Document, DocumentSource, MediaType};
@@ -69,7 +69,6 @@ async fn assert_parity(document: &Document) {
                         ScanOptions {
                             cache: true,
                             threads,
-                            prune: true,
                         },
                     )
                     .await

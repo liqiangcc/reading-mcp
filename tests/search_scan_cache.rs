@@ -81,7 +81,7 @@ async fn search(
         .await
         .unwrap_or_else(|error| panic!("plain search {query:?}: {error}"));
     assert_eq!(plain, fast, "the fast scan differs for query {query:?}");
-    fast
+    fast.hits
 }
 
 async fn text_document(source: &str, text: &str) -> Document {

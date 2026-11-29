@@ -3,9 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use reading_mcp::application::ports::{
-    DocumentRepository, LexicalSearchHit, Parser, RetrievedResource, SearchIndex,
-};
+use reading_mcp::application::ports::{DocumentRepository, Parser, RetrievedResource, SearchIndex};
 use reading_mcp::domain::{Document, DocumentSource, MediaType, Section};
 use reading_mcp::infrastructure::{ScanOptions, SqliteDocumentRepository, SqliteSearchIndex};
 use reading_mcp::parsing::MarkdownParser;
@@ -90,7 +88,7 @@ async fn a_search_issued_while_the_warm_runs_returns_the_same_hits() {
     let document = large_multi_section_document().await;
     store_and_index(&repository, &index, &document).await;
 
-    let expected: Vec<Vec<LexicalSearchHit>> = {
+    let expected = {
         let mut expected = Vec::new();
         for query in QUERIES {
             expected.push(
@@ -149,7 +147,7 @@ async fn a_second_document_in_the_slot_leaves_the_old_warm_nothing_to_fill() {
         .await
         .expect("search the second document");
     assert!(
-        !second_hits.is_empty(),
+        !second_hits.hits.is_empty(),
         "the second document holds the query"
     );
     assert_eq!(

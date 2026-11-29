@@ -262,9 +262,9 @@ async fn every_kind_of_text_round_trips_through_every_reader() {
         .search_lexical_with_options(&document.id, "宋史記載", 5, ScanOptions::production())
         .await
         .expect("CJK search");
-    assert!(!cjk.is_empty(), "the CJK text must be searchable");
+    assert!(!cjk.hits.is_empty(), "the CJK text must be searchable");
     assert!(
-        cjk.iter().any(|hit| hit.snippet.contains("宋史記載")),
+        cjk.hits.iter().any(|hit| hit.snippet.contains("宋史記載")),
         "the CJK snippet must hold the query: {cjk:?}"
     );
     let ascii = search
@@ -272,7 +272,10 @@ async fn every_kind_of_text_round_trips_through_every_reader() {
         .await
         .expect("ASCII search");
     assert!(
-        ascii.iter().any(|hit| hit.snippet.contains("xylophone")),
+        ascii
+            .hits
+            .iter()
+            .any(|hit| hit.snippet.contains("xylophone")),
         "the ASCII snippet must hold the query: {ascii:?}"
     );
 }

@@ -138,6 +138,25 @@ async fn unordered_and_already_numbered_list_items_are_unchanged() {
     );
 }
 
+#[tokio::test]
+async fn epub_ordered_item_with_two_paragraphs_keeps_its_ordinal_once() {
+    let document = HtmlParser
+        .parse(html_resource(
+            r#"<html><body>
+<h1>Lists</h1>
+<ol start="4"><li><p>First paragraph.</p><p>Second paragraph.</p></li><li>Plain item.</li></ol>
+</body></html>"#,
+        ))
+        .await
+        .expect("HTML should parse");
+
+    // The marker belongs to the item, so it goes on the item's first paragraph only.
+    assert_eq!(
+        block_texts(&document),
+        vec!["4. First paragraph.", "Second paragraph.", "5. Plain item."]
+    );
+}
+
 fn block_texts(document: &reading_mcp::domain::Document) -> Vec<String> {
     let map = document
         .normalized_block_map()
@@ -171,6 +190,132 @@ async fn headingless_html_blocks_keep_contiguous_source_order() {
     assert_eq!(map.blocks.len(), 2);
     assert_eq!(map.blocks[0].source_order, 0);
     assert_eq!(map.blocks[1].source_order, 1);
+}
+
+#[tokio::test]
+async fn epub_blockquote_with_three_paragraphs_emits_three_blocks() {
+    let document = HtmlParser
+        .parse(html_resource(
+            r#"<html><body>
+<h1 id="chapter">Chapter</h1>
+<blockquote id="quote"><p>First quoted sentence.</p><p>Second quoted sentence.</p><p>Third quoted sentence.</p></blockquote>
+<ul><li id="steps"><p>Step one.</p><p>Step two.</p></li></ul>
+<p>After the quote.</p>
+</body></html>"#,
+        ))
+        .await
+        .expect("HTML should parse");
+
+    let map = document
+        .normalized_block_map()
+        .expect("block map should validate")
+        .expect("block map should exist");
+    assert_eq!(
+        map.blocks
+            .iter()
+            .map(|block| block.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            NormalizedBlockKind::BlockQuote,
+            NormalizedBlockKind::BlockQuote,
+            NormalizedBlockKind::BlockQuote,
+            NormalizedBlockKind::ListItem,
+            NormalizedBlockKind::ListItem,
+            NormalizedBlockKind::Paragraph,
+        ]
+    );
+
+    let owner = document
+        .find_section(&map.blocks[0].owner_section_id)
+        .expect("block owner should exist");
+    assert_eq!(
+        owner.content,
+        "First quoted sentence.\n\nSecond quoted sentence.\n\nThird quoted sentence.\n\nStep one.\n\nStep two.\n\nAfter the quote."
+    );
+
+    let expected = [
+        "First quoted sentence.",
+        "Second quoted sentence.",
+        "Third quoted sentence.",
+        "Step one.",
+        "Step two.",
+        "After the quote.",
+    ];
+    for (source_order, (block, expected_text)) in map.blocks.iter().zip(expected).enumerate() {
+        assert_eq!(block.source_order, source_order);
+        assert_eq!(block.block_index, source_order + 1);
+        assert_eq!(
+            owner
+                .normalized_text_slice(block.normalized_range)
+                .expect("block range must resolve"),
+            expected_text
+        );
+        assert_eq!(owner.content.matches(expected_text).count(), 1);
+    }
+
+    // The container's anchor still locates every paragraph it was split into.
+    assert_eq!(map.blocks[0].native_anchor.as_deref(), Some("quote"));
+    assert_eq!(map.blocks[2].native_anchor.as_deref(), Some("quote"));
+    assert_eq!(map.blocks[3].native_anchor.as_deref(), Some("steps"));
+    assert_eq!(map.blocks[5].native_anchor.as_deref(), None);
+}
+
+#[tokio::test]
+async fn epub_container_without_paragraph_children_stays_one_block() {
+    let document = HtmlParser
+        .parse(html_resource(
+            r#"<html><body>
+<h1 id="chapter">Chapter</h1>
+<blockquote id="plain">Quoted line one.<br/>Quoted line two.</blockquote>
+<ul><li id="item">Item one. Item two.</li></ul>
+<ul><li id="outer"><p>Outer step.</p><blockquote><p>Nested note.</p></blockquote></li></ul>
+</body></html>"#,
+        ))
+        .await
+        .expect("HTML should parse");
+
+    let map = document
+        .normalized_block_map()
+        .expect("block map should validate")
+        .expect("block map should exist");
+    let owner = document
+        .find_section(&map.blocks[0].owner_section_id)
+        .expect("block owner should exist");
+
+    // A quote or item with no `<p>` child keeps its whole text in one block, exactly as before.
+    assert_eq!(
+        owner
+            .normalized_text_slice(map.blocks[0].normalized_range)
+            .expect("block range must resolve"),
+        "Quoted line one.Quoted line two."
+    );
+    assert_eq!(
+        owner
+            .normalized_text_slice(map.blocks[1].normalized_range)
+            .expect("block range must resolve"),
+        "Item one. Item two."
+    );
+    // An item whose text is not all inside its paragraphs (here a nested quote) is not split, so
+    // the nested text is still there and is emitted once.
+    assert_eq!(
+        map.blocks
+            .iter()
+            .map(|block| block.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            NormalizedBlockKind::BlockQuote,
+            NormalizedBlockKind::ListItem,
+            NormalizedBlockKind::ListItem,
+        ]
+    );
+    assert_eq!(
+        owner
+            .normalized_text_slice(map.blocks[2].normalized_range)
+            .expect("block range must resolve"),
+        "Outer step.Nested note."
+    );
+    assert_eq!(owner.content.matches("Nested note.").count(), 1);
+    assert_eq!(owner.content.matches("Outer step.").count(), 1);
 }
 
 #[tokio::test]

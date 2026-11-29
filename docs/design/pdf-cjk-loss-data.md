@@ -1,5 +1,7 @@
 # Which fonts make the default PDF backend lose CJK characters (PDF-1b)
 
+> Status: Measurement note (PDF-1b), merged in #210; no product code change.
+
 Measurement only. No product code changed. The 25-paper list is committed
 (`scripts/pdf-cjk-ids.txt`); the PDFs, the per-paper font inventories and the one-page repro
 are CI artifacts.

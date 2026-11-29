@@ -1,6 +1,6 @@
 # Reading MCP — Actionable Structure Continuation Design
 
-> Status: proposed bounded design for Phase 1
+> Status: implemented in #42 for the v1 structure cursor; superseded by the v1 tool deletion (#269).
 >
 > Branch: `design/structure-continuation`
 >

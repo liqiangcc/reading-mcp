@@ -1,5 +1,7 @@
 # V2-4a: every measurement script gets an opt-in v2 mode
 
+> Status: Implemented in #246 (V2-4a); completed by V2-4b (#265, #269, #270).
+
 Step 1 of deleting the v1 tools (v2-4b removes them). Every gate keeps measuring exactly what it
 measured: each script grows `--tools v1|v2` and only the v2 mode starts its servers
 with `READING_MCP_TOOLS=v2` and calls the v2 tool set (`open`, `outline`, `read`, `cite`,

@@ -1,5 +1,7 @@
 # A positional text layer for the default PDF backend (PDF-7b-A)
 
+> Status: Design only (#244), not pursued: the staged implementation lives on the unmerged `feat/pdf7b1-positional-lines` branch and is not in `main`.
+
 Design only. **No product code changed, nothing compiled or run on this host.** Every number
 below is either read from a file (with its line), from a design note, from a run artifact, or is
 labelled an **estimate** with the method that produced it. The task's own stop lines were

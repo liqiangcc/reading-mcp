@@ -19,7 +19,7 @@ worktree creation and the subsequent documentation commit/push/PR.
   heuristics, 12-line split, mocked-only evidence and child-tree cleanup gaps are
   reflected in design sections 2/4/6/7. These are static risks, not claimed new
   failures reproduced on real samples.
-- Checked `/AGENTS.md`, `/root/AGENTS.md`, workspace root and tracked main/worktree
+- Checked `/AGENTS.md`, `<workspace>/AGENTS.md`, workspace root and tracked main/worktree
   files: no applicable AGENTS.md found. No additional agent instructions discovered.
 - Read `docs/CODEX_EXECUTION.md` fully, plus its two full mandated specifications:
   rollout plan (1,525 lines) and sentence closure amendment (650 lines). Read
@@ -67,7 +67,7 @@ git status. No keys, interrupts, messages, new prompts, or tasks were sent.
 - `r-89`: pane PID 774847, existing Codex process 774865 remained alive but the
   terminal was at the user input prompt after its completed nine-tool comparison.
   Repeated CPU-time observation stayed `00:10:52`; no cargo/build/deploy child.
-  `/root/reading-mcp-issue89` clean at `2f31f95...`; original cwd also clean.
+  the issue-89 checkout clean at `2f31f95...`; original cwd also clean.
   This is an idle existing session, not a killed/terminated session.
 - `reading-mcp-issue-95-fix`: pane PID 1571568, `pstree` showed only bash, terminal
   back at shell after `run-actions.sh`. Independent source checkout under its
@@ -88,16 +88,16 @@ change config, install packages, run OCR/tests, or touch canonical state.
 | Item | Live observation |
 | --- | --- |
 | Service | reading-mcp-tunnel.service, active/running, MainPID 987247, user root |
-| Working directory | /root/reading-mcp |
-| ExecStart | /root/.local/bin/tunnel-client run --profile-dir /root/.config/tunnel-client --profile reading-mcp |
-| Secret file | /root/.env (contents not emitted) |
-| Binary symlink | /root/reading-mcp/target/release/reading-mcp -> reading-mcp-1569c68d6220d129beb1f3218cd22d57f26f331c |
+| Working directory | `<workdir>` |
+| ExecStart | `<tunnel-client>` run --profile-dir `<profile-dir>` --profile `<profile>` |
+| Secret file | `<environment-file>` (contents not emitted) |
+| Binary symlink | `<workdir>/target/release/reading-mcp` -> a versioned binary |
 | Actual binary SHA256 | `1d56567c7c766a665de0f2287947dcf20bac652f51d660086e5f8c8810191ca6` |
-| PDF interpreter | /opt/reading-mcp/pdf-layout-1.28.2/bin/python |
+| PDF interpreter | `<pdf-layout-venv>/bin/python` |
 | Python packages | PyMuPDF, pymupdf4llm, pymupdf-layout all 1.28.2 |
 | Source-view pixel configuration | 16000000 |
 | Tunnel client | 0.0.14+0f870e50a973fa820d4c409000059e181e8d242b |
-| State present | /root/.reading-mcp, 580 MiB; SQLite/WAL/SHM and cache present |
+| State present | `<state-dir>`, 580 MiB; SQLite/WAL/SHM and cache present |
 | PDF dependency directory | 293 MiB |
 | Host | Ubuntu 24.04.4 LTS, x86_64 package target, 2 CPUs |
 | Memory snapshot | 1966 MiB total, 868 MiB available |

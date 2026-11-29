@@ -1,5 +1,7 @@
 # Why PDF sentences come out too long, too short, or full of page furniture (PDF-6a)
 
+> Status: Measurement note (PDF-6a), merged in #233. Its ranked fixes landed in #237, #242, #251 and #253.
+
 Measurement only. No product code changed, nothing compiled or run on the measuring host: the
 numbers come from GitHub Actions, the corpus is the committed PDF-5a list, and the PDFs are
 never committed.

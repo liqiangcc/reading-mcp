@@ -1,5 +1,7 @@
 # Cache-free O(page) reads (R2c-4a)
 
+> Status: Implemented in #201 (R2c-4).
+
 Design note only: this task changes no code. It designs the change that makes every per-call TextUnit read cost O(page) through
 indexed SQLite lookups alone, with `SectionLayoutCache` and `CachedSectionLayout` deleted and no in-process cache on the read path.
 Tool responses must stay byte-identical.

@@ -1,6 +1,6 @@
 # Named-section Boundary / No-lookahead Scope Gate Design
 
-> Status: bounded design for Issue #69
+> Status: implemented in #71 for the v1 `get_document_structure` scope gate; superseded by the v1 tool deletion (#269).
 >
 > Baseline: `main` at `31972fecaf48baa52128c3a7d991727df60ac3d8`
 >

@@ -1,5 +1,7 @@
 # Open peak memory, measured now (MEM-2a)
 
+> Status: Measurement note (MEM-2a); no product code change. The one-off workflow was removed in #279; use `memory-profile.yml` or `heap-profile.yml` for new open-peak measurements.
+
 Measurement only: nothing the server does changes. The release server runs with
 `READING_MCP_TOOLS=v1`, the default PDF backend, telemetry on for the RSS runs and off for the
 heaptrack runs, on a fresh state directory per input. Every number below comes from one successful

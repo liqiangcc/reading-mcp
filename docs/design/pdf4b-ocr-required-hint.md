@@ -1,5 +1,7 @@
 # PDF-4b: the v2 `ocr_required` answer says what the PDF lacks and what the reader can do
 
+> Status: Implemented in #231 (PDF-4b).
+
 PDF-4a (#224) made the default PDF backend answer `ApplicationError::OcrRequired(
 OcrRequiredDetail::measured(pages, characters))` for an image-only PDF, and the
 `Display` string carries both numbers. v2 threw that away: `src/mcp/v2_contracts.rs`

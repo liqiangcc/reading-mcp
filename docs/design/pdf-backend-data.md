@@ -1,5 +1,7 @@
 # PDF backend data: 30 real papers, default vs layout (PDF-1a)
 
+> Status: Measurement note (PDF-1a), merged in #208; no product code change.
+
 Measurement only. No product code changed; the corpus list is committed
 (`scripts/pdf-corpus-ids.txt`), the PDFs are not.
 

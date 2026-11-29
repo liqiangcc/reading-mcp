@@ -1,5 +1,7 @@
 # SEC-2: the hot readers answer from the point-query rows
 
+> Status: Implemented in #223 (SEC-2).
+
 This document is the inventory the SEC-2 change is built on. It lists, per hot path, every use of a
 `Document` or `Section` value reachable from that path and says which SEC-1 point-query call (or
 which existing per-section call) now serves it, which uses still need the whole document and why,

@@ -1,6 +1,6 @@
 # Open Reading Profile Design
 
-> Status: Proposed design
+> Status: implemented in #36; dropped for v2 in #259 (the v2 `open` answer carries no profile).
 >
 > Branch: `design/open-reading-profile`
 >

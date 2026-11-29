@@ -1,6 +1,6 @@
 # EPUB-First Structure Reliability Design
 
-> Status: Draft for design review
+> Status: implemented in #27, #28, #29 and #30 (EPUB-first navigation, reconciliation, block model and validator; ADR 0003).
 >
 > Branch: `design/epub-structure-reliability`
 >

@@ -1,6 +1,6 @@
 # Whole-Document Section Body Reading Order Design
 
-Status: accepted bounded design for whole-document sentence-first composition.
+Status: implemented in #46 (canonical `body-order/v1`).
 
 This design deliberately does not add an MCP Tool or a synthetic `document_complete` flag. It
 defines the evidence and composition rules that an Agent uses with the existing seven Tools.

@@ -1,5 +1,7 @@
 # Reading MCP Use-Case-First Tool Contract Design
 
+> Status: superseded — the historical use-case-first tool baseline; the current surface is the seven v2 tools (ADR 0004, #196-#203, #269).
+
 > Status: Accepted design proposal
 >
 > Branch: `design/tool-contract-use-cases`

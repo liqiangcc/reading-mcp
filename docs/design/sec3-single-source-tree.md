@@ -1,5 +1,7 @@
 # SEC-3: one source for the section tree and the body order
 
+> Status: Implemented in #226 (SEC-3).
+
 SEC-1 (#221) added `document_header_v1`, `document_sections_v1` and
 `document_body_order_rows_v1` next to the old copies. SEC-2 (#223) moved the hot readers onto the
 rows. This change removes the old copies, so the tree and the body order live only in their rows:

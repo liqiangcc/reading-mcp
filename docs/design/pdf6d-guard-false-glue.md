@@ -1,5 +1,7 @@
 # Which events keep a PDF paragraph coarse (PDF-6d)
 
+> Status: Implemented in #237 (PDF-6d).
+
 Measurement for PDF-6a's ranked fix 2, then the one narrowing it justifies. Issue #232.
 
 The #139 guard (`looks_like_unreliable_fallback_text`, `src/domain/segmentation.rs:1016`) refuses

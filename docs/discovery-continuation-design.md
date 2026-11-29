@@ -1,6 +1,6 @@
 # Discovery Continuation Design
 
-Status: accepted bounded design for the `list_documents` continuation phase.
+Status: implemented in #44 for the v1 `list_documents` cursor; superseded by the v2 `browse` surface, which takes no cursor (#269).
 
 This document freezes the `list_documents` continuation state machine. Directory navigation is a
 separate `list_directory` capability; it does not change this document-discovery contract.

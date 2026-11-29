@@ -27,6 +27,17 @@ pub enum SearchCandidateKind {
     Sentence,
 }
 
+impl SearchCandidateKind {
+    /// The `kind` a v2 search hit reports: what the hit's handle names.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Section => "section",
+            Self::Paragraph => "paragraph",
+            Self::Sentence => "sentence",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocatedSearchHit {
     pub section_id: SectionId,

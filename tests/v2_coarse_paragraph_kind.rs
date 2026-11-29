@@ -1,10 +1,12 @@
 //! V2-KIND (#232 A/C): a v2 `read` in sentence mode that hands back a whole paragraph says so,
-//! and `cite` reports the same fact for the paragraph's handle.
+//! and says why, and `cite` reports the same fact for the paragraph's handle.
 //!
 //! The paragraph guard of #139 stays as it is: a fallback paragraph whose text shows merge or
 //! corruption evidence is still returned whole. What changes is that the answer now carries the
-//! `kind` (read) and the v1 `effective_kind`/`degradation` pair (cite), so a caller that reads one
-//! sentence at a time can see it got a paragraph. A normal sentence's answer is byte-identical.
+//! `kind` (read), the `degradation` code `cite` already gave (read, additive) and the v1
+//! `effective_kind`/`degradation` pair (cite), so a caller that reads one sentence at a time can
+//! see it got a paragraph and why. A normal sentence's answer is byte-identical, and `cite` names
+//! a table `table` in both tools.
 
 use std::path::Path;
 
@@ -160,6 +162,10 @@ async fn a_guarded_paragraph_comes_back_whole_and_marked_in_both_read_views() {
         flat["kind"], "paragraph",
         "a whole paragraph in sentence mode must carry kind=paragraph: {flat}"
     );
+    assert_eq!(
+        flat["degradation"], COARSE_ONLY,
+        "a whole paragraph in sentence mode must say why it is whole: {flat}"
+    );
     let at = flat["at"].as_str().expect("the item's own handle");
     assert_eq!(
         at.matches(".p").count(),
@@ -172,11 +178,13 @@ async fn a_guarded_paragraph_comes_back_whole_and_marked_in_both_read_views() {
             .unwrap_or(false),
         "a paragraph handle has no sentence part: {at}"
     );
-    // The marker sits in the flat view's contract position, between `section` and `text`.
+    // The markers sit in the flat view's contract position, between `section` and `text`.
     let text = raw(&first);
     assert!(
-        text.contains(r#""kind":"paragraph","text":"16 October 1964"#),
-        "kind must precede text in the flat object: {text}"
+        text.contains(
+            r#""kind":"paragraph","degradation":"requested_sentence_but_paragraph_is_coarse_only","text":"16 October 1964"#
+        ),
+        "kind and degradation must precede text in the flat object: {text}"
     );
 
     // Batch view: the same paragraph is the third element of its item.
@@ -281,8 +289,8 @@ async fn paragraph_mode_on_a_guarded_paragraph_is_unchanged() {
         );
     }
     assert!(
-        !raw(&answer).contains(r#""kind""#),
-        "unit=paragraph must not name a kind: {}",
+        !raw(&answer).contains(r#""kind""#) && !raw(&answer).contains(r#""degradation""#),
+        "unit=paragraph must not name a kind or a degradation: {}",
         raw(&answer)
     );
 
@@ -331,10 +339,14 @@ async fn a_table_paragraph_keeps_its_own_kind() {
         "a table paragraph must keep kind=table: {batch}"
     );
 
-    // The flat view of the same table says the same thing.
+    // The flat view of the same table says the same thing, and why it is whole.
     let flat = payload(&v2_read(&client, table_handle, json!({})).await);
     assert_eq!(flat["text"], Value::String(table_text.clone()));
     assert_eq!(flat["kind"], "table");
+    assert_eq!(
+        flat["degradation"], NON_PROSE,
+        "a table returned whole in sentence mode must say why: {flat}"
+    );
 
     // A prose sentence next to it still carries no kind.
     for (_, text, kind) in &items {
@@ -423,8 +435,8 @@ async fn cite_reports_the_non_prose_code_of_a_table_paragraph() {
 
     let cite = payload(&call(&client, "cite", json!({ "at": [table] })).await);
     assert_eq!(
-        cite["items"][0]["effective_kind"], "paragraph",
-        "a table is a paragraph unit: {cite}"
+        cite["items"][0]["effective_kind"], "table",
+        "a table must be table in both tools: {cite}"
     );
     assert_eq!(
         cite["items"][0]["degradation"], NON_PROSE,
@@ -459,8 +471,8 @@ async fn the_tool_descriptions_name_the_new_fields() {
 
     let read = description("read");
     assert!(
-        read.contains("kind=paragraph"),
-        "read must say a whole paragraph comes back marked: {read}"
+        read.contains("kind") && read.contains("degradation"),
+        "read must name the two fields a whole paragraph carries: {read}"
     );
     let cite = description("cite");
     assert!(

@@ -1,8 +1,9 @@
-//! The v2 `search` tool: v1 lexical search, answered as sentence handles a caller can read.
+//! The v2 `search` tool: v1 lexical search, answered as handles a caller can read.
 //!
-//! The ranking is exactly the v1 `search_document` ranking. Each hit is converted to the sentence
-//! handle of its resolved locator, so `read(from=hit)` opens the matching sentence directly, and
-//! the snippet is bounded so a hit costs a handful of tokens.
+//! The ranking is exactly the v1 `search_document` ranking. Each hit is converted to the handle of
+//! the unit its resolved locator names — a sentence, a paragraph (a list item, blockquote, code
+//! block or unsplit paragraph) or a section (a title match) — so `read(from=hit)` opens the unit the
+//! match was found in, and the snippet is bounded so a hit costs a handful of tokens.
 
 use std::sync::Arc;
 
@@ -13,7 +14,10 @@ use crate::application::reading_error::ReadingError;
 use crate::application::search_document::{
     SearchCandidateKind, SearchDocumentCommand, SearchDocumentUseCase,
 };
-use crate::application::short_handle::{SectionHandle, parse_handle, sentence_handle};
+use crate::application::short_handle::{
+    SectionHandle, paragraph_handle, parse_handle, sentence_handle,
+};
+use crate::domain::SectionId;
 
 /// The longest snippet a hit carries, in characters.
 pub const MAX_SNIPPET_CHARS: usize = 120;
@@ -31,8 +35,12 @@ pub struct SearchReadingCommand {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchReadingHit {
+    /// The handle of the unit the match was found in: a sentence, paragraph or section handle.
     pub handle: String,
     pub snippet: String,
+    /// What `handle` names, so a caller knows whether the hit is a sentence, a whole paragraph or
+    /// a section reached by its title.
+    pub kind: SearchCandidateKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,19 +111,26 @@ impl SearchReadingUseCase {
             .await?;
 
         let mut sections: Vec<(String, String)> = Vec::new();
-        let mut hits = Vec::new();
+        // Every returned hit with the section and paragraph it belongs to, so a paragraph hit that
+        // duplicates a sentence hit of the same paragraph can be dropped after the loop.
+        let mut pending: Vec<(SearchReadingHit, SectionId, Option<usize>)> = Vec::new();
+        let mut sentence_paragraphs: Vec<(SectionId, usize)> = Vec::new();
         for hit in found.hits {
-            // Only a sentence candidate becomes a sentence handle. A section or paragraph
-            // candidate is not a sentence, and the contract promises sentence handles.
-            if hit.candidate_kind != SearchCandidateKind::Sentence {
-                continue;
+            // A paragraph is streamed whole only when it has no sentences; a prose paragraph is
+            // already covered by its sentence hits, and its paragraph hit is dropped below.
+            let paragraph_index = hit.text_locator.paragraph_index;
+            let sentence_index = hit.text_locator.sentence_index;
+            match hit.candidate_kind {
+                // A sentence and a paragraph hit name a paragraph; a section hit names only the
+                // section. A hit without the index its kind needs is not readable, so it is skipped.
+                SearchCandidateKind::Sentence
+                    if paragraph_index.is_none() || sentence_index.is_none() =>
+                {
+                    continue;
+                }
+                SearchCandidateKind::Paragraph if paragraph_index.is_none() => continue,
+                _ => {}
             }
-            let Some(paragraph_index) = hit.text_locator.paragraph_index else {
-                continue;
-            };
-            let Some(sentence_index) = hit.text_locator.sentence_index else {
-                continue;
-            };
             let section_key = self
                 .text_unit_index
                 .section_key(resolved.id(), &hit.section_id)
@@ -132,13 +147,42 @@ impl SearchReadingUseCase {
             };
             let section_handle = section.to_string();
             if !sections.iter().any(|(known, _)| *known == section_handle) {
-                sections.push((section_handle, hit.title));
+                sections.push((section_handle.clone(), hit.title));
             }
-            hits.push(SearchReadingHit {
-                handle: sentence_handle(&section, paragraph_index, sentence_index),
-                snippet: truncate_snippet(&hit.snippet),
-            });
+            let handle = match (hit.candidate_kind, paragraph_index, sentence_index) {
+                (SearchCandidateKind::Sentence, Some(paragraph_index), Some(sentence_index)) => {
+                    sentence_paragraphs.push((hit.section_id.clone(), paragraph_index));
+                    sentence_handle(&section, paragraph_index, sentence_index)
+                }
+                (SearchCandidateKind::Paragraph, Some(paragraph_index), _) => {
+                    paragraph_handle(&section, paragraph_index)
+                }
+                // A section hit is reached by its title; the section handle reads from its start.
+                _ => section_handle,
+            };
+            pending.push((
+                SearchReadingHit {
+                    handle,
+                    snippet: truncate_snippet(&hit.snippet),
+                    kind: hit.candidate_kind,
+                },
+                hit.section_id,
+                paragraph_index,
+            ));
         }
+        let hits = pending
+            .into_iter()
+            .filter(|(hit, section_id, paragraph_index)| {
+                hit.kind != SearchCandidateKind::Paragraph
+                    || !sentence_paragraphs
+                        .iter()
+                        .any(|(sentence_section, sentence_paragraph)| {
+                            sentence_section == section_id
+                                && Some(*sentence_paragraph) == *paragraph_index
+                        })
+            })
+            .map(|(hit, _, _)| hit)
+            .collect::<Vec<_>>();
         Ok(SearchReadingResult {
             total: hits.len(),
             sections,

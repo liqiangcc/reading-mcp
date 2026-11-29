@@ -144,14 +144,17 @@ pub(crate) fn manifest_hash<T: Serialize>(candidates: &T) -> Result<String, Appl
     let mut hasher = Sha256::new();
     hasher.update(b"reading-mcp/discovery-manifest/v1\0");
     hasher.update(bytes);
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    Ok(format!(
+        "sha256:{}",
+        crate::hex::hex_lower(hasher.finalize())
+    ))
 }
 
 fn checksum(payload: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(DISCOVERY_CURSOR_CHECKSUM_DOMAIN);
     hasher.update(payload);
-    format!("sha256:{:x}", hasher.finalize())
+    format!("sha256:{}", crate::hex::hex_lower(hasher.finalize()))
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

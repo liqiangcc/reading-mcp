@@ -279,7 +279,7 @@ fn validated_ocr_required(output: &[u8], raw: &[u8]) -> bool {
     serde_json::from_slice::<OcrRequiredFailure>(output).is_ok_and(|failure| {
         failure.schema == "pdf-layout-ocr-required/v1"
             && failure.error == "OCR_REQUIRED"
-            && failure.original_sha256 == format!("{:x}", Sha256::digest(raw))
+            && failure.original_sha256 == crate::hex::hex_lower(Sha256::digest(raw))
     })
 }
 
@@ -602,7 +602,7 @@ impl Parser for LayoutPdfParser {
         {
             use sha2::{Digest, Sha256};
             let meta = MetaIdentity {
-                original_sha256: format!("{:x}", Sha256::digest(&resource.bytes)),
+                original_sha256: crate::hex::hex_lower(Sha256::digest(&resource.bytes)),
                 runtime_identity_sha256: identity.sha256.clone(),
                 layout_namespace: PDF_LAYOUT_CACHE_NAMESPACE.into(),
             };
@@ -802,7 +802,7 @@ impl Parser for LayoutPdfParser {
                     use sha2::{Digest, Sha256};
                     let error = validated_worker_failure(
                         &output,
-                        &format!("{:x}", Sha256::digest(&resource.bytes)),
+                        &crate::hex::hex_lower(Sha256::digest(&resource.bytes)),
                         &identity.sha256,
                     );
                     if matches!(error, ApplicationError::OcrResourceLimit) {
@@ -915,7 +915,10 @@ impl Parser for LayoutPdfParser {
                     .ok_or_else(|| failed("missing binding map"))?;
                 let map_bytes = serde_json::to_vec(&map).map_err(failed)?;
                 use sha2::{Digest, Sha256};
-                let binding_digest = format!("sha256:{:x}", Sha256::digest(map_bytes));
+                let binding_digest = format!(
+                    "sha256:{}",
+                    crate::hex::hex_lower(Sha256::digest(map_bytes))
+                );
                 derivation.binding_map_sha256 = Some(binding_digest.clone());
                 document
                     .metadata
@@ -1356,7 +1359,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         let raw = b"public synthetic PDF bytes";
         let value = serde_json::json!({"schema":"pdf-layout-ocr-required/v1",
-            "original_sha256":format!("{:x}", Sha256::digest(raw)),"error":"OCR_REQUIRED"});
+            "original_sha256":crate::hex::hex_lower(Sha256::digest(raw)),"error":"OCR_REQUIRED"});
         let check = |value: &serde_json::Value| {
             validated_ocr_required(&serde_json::to_vec(value).unwrap(), raw)
         };

@@ -53,7 +53,10 @@ async fn supplementary_mixed_native_anchors_preserve_actual_canonical_order() {
     ] {
         let source = DocumentSource(format!("file:///supplementary/{case}.pdf"));
         let raw = std::fs::read(inputs.join(format!("{case}.pdf"))).unwrap();
-        let raw_hash = format!("sha256:{:x}", sha2::Sha256::digest(&raw));
+        let raw_hash = format!(
+            "sha256:{}",
+            reading_mcp::hex::hex_lower(sha2::Sha256::digest(&raw))
+        );
         let document = parser
             .parse(RetrievedResource {
                 source: source.clone(),
@@ -146,7 +149,10 @@ async fn existing_layers_have_persistent_native_coverage_without_engine_attempts
     for case in ["F03", "F04-form", "F04-flat"] {
         let source = DocumentSource(format!("file:///frozen/{case}.pdf"));
         let bytes = std::fs::read(format!("tests/fixtures/scanned_pdf/pdf/{case}.pdf")).unwrap();
-        let raw_hash = format!("sha256:{:x}", sha2::Sha256::digest(&bytes));
+        let raw_hash = format!(
+            "sha256:{}",
+            reading_mcp::hex::hex_lower(sha2::Sha256::digest(&bytes))
+        );
         let document = parser
             .parse(RetrievedResource {
                 source: source.clone(),
@@ -427,7 +433,10 @@ async fn real_f05_blank_page_is_persisted_without_an_engine_attempt() {
         .unwrap();
     assert_eq!(
         document.content_hash.0,
-        format!("sha256:{:x}", sha2::Sha256::digest(&bytes))
+        format!(
+            "sha256:{}",
+            reading_mcp::hex::hex_lower(sha2::Sha256::digest(&bytes))
+        )
     );
     document.validate_ocr_publication().unwrap();
     let blob = store
@@ -485,7 +494,10 @@ async fn real_f07_ocr_publishes_typed_evidence_and_page_bindings() {
     assert!(units.units.len() > 1);
     assert_eq!(
         document.content_hash.0,
-        format!("sha256:{:x}", sha2::Sha256::digest(&bytes))
+        format!(
+            "sha256:{}",
+            reading_mcp::hex::hex_lower(sha2::Sha256::digest(&bytes))
+        )
     );
     let derivation: reading_mcp::domain::OcrDerivation =
         serde_json::from_str(document.metadata.get("ocr_derivation").unwrap()).unwrap();

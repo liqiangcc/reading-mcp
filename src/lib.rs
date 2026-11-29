@@ -3,6 +3,7 @@
 
 pub mod application;
 pub mod domain;
+pub mod hex;
 pub mod infrastructure;
 pub mod json;
 pub mod mcp;

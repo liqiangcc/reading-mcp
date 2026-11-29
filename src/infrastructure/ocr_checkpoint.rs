@@ -32,7 +32,7 @@ pub fn checkpoint_key(
         ]
         .concat(),
     );
-    format!("{digest:x}")
+    crate::hex::hex_lower(digest)
 }
 
 #[derive(Debug)]

@@ -237,7 +237,7 @@ impl BlankRasterEvidence {
             digest.update(&bytes[..count]);
             remaining -= count as u64;
         }
-        if format!("{:x}", digest.finalize()) != self.samples_sha256 {
+        if crate::hex::hex_lower(digest.finalize()) != self.samples_sha256 {
             return Err("blank raster pixel digest mismatch".into());
         }
         Ok(())
@@ -895,8 +895,8 @@ mod blank_tests {
             "complete":true,"attempts":[],"selection":[],"components":[],
             "native_regions":[{"source_box":7,"source_class":"text","bbox":[0,0,0.96,0.96],"text":"X"}],
             "native_coverage":{"schema":"ocr-native-raster-coverage/v1","width":4,"height":4,
-                "padding_pixels":2,"source_samples_sha256":format!("{:x}",Sha256::digest([0_u8;48])),
-                "masked_samples_sha256":format!("{:x}",Sha256::digest([255_u8;48])),"uncovered_samples":0,
+                "padding_pixels":2,"source_samples_sha256":crate::hex::hex_lower(Sha256::digest([0_u8;48])),
+                "masked_samples_sha256":crate::hex::hex_lower(Sha256::digest([255_u8;48])),"uncovered_samples":0,
                 "masks":[{"source_box":7,"text":"X","bbox":[0.24,0.24,0.48,0.48],"pixel_bbox":[0,0,4,4]}]}
         });
         let decode = |value| serde_json::from_value::<OcrPageObservations>(value).unwrap();
@@ -934,15 +934,15 @@ mod blank_tests {
             "schema":"ocr-regional-observations/v3", "page":1, "page_bounds":[0,0,0.24,0.24],
             "complete":true,"attempts":[],"selection":[],"components":[],
             "blank_raster":{"width":1,"height":1,"channels":3,"white_samples":3,"glyph_spans":0,
-                "samples_sha256":format!("{:x}", Sha256::digest([255_u8;3]))}
+                "samples_sha256":crate::hex::hex_lower(Sha256::digest([255_u8;3]))}
         }))
         .unwrap();
         assert!(observation.validate(1).unwrap().is_empty());
         observation.blank_raster.as_mut().unwrap().samples_sha256 =
-            format!("{:x}", Sha256::digest([255_u8, 254, 255]));
+            crate::hex::hex_lower(Sha256::digest([255_u8, 254, 255]));
         assert!(observation.validate(1).unwrap_err().contains("digest"));
         observation.blank_raster.as_mut().unwrap().samples_sha256 =
-            format!("{:x}", Sha256::digest([255_u8; 3]));
+            crate::hex::hex_lower(Sha256::digest([255_u8; 3]));
         observation.attempts.push(OcrRawAttempt {
             id: OcrAttemptId::Primary,
             psm: 3,

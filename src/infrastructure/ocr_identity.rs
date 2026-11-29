@@ -94,7 +94,7 @@ fn hash_file(path: &Path) -> Result<String, String> {
         }
         hash.update(&buffer[..count]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(crate::hex::hex_lower(hash.finalize()))
 }
 
 #[cfg(test)]
@@ -117,7 +117,7 @@ mod tests {
         let mut bytes = vec![42_u8; 3 * 1024 * 1024 + 7];
         std::fs::write(&path, &bytes).unwrap();
         let before = hash_file(&path).unwrap();
-        assert_eq!(before, format!("{:x}", Sha256::digest(&bytes)));
+        assert_eq!(before, crate::hex::hex_lower(Sha256::digest(&bytes)));
         *bytes.last_mut().unwrap() = 43;
         std::fs::write(&path, &bytes).unwrap();
         assert_ne!(before, hash_file(&path).unwrap());

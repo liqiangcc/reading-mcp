@@ -370,7 +370,10 @@ impl SourceViewUseCase {
                     )));
                 }
 
-                let actual_hash = format!("sha256:{:x}", Sha256::digest(&resource.bytes));
+                let actual_hash = format!(
+                    "sha256:{}",
+                    crate::hex::hex_lower(Sha256::digest(&resource.bytes))
+                );
                 if actual_hash != document.content_hash.0 {
                     return Err(ApplicationError::StaleLocator(format!(
                         "raw content hash changed from {} to {}",
@@ -535,7 +538,7 @@ fn rendered_cache_key(
     component("jpeg_quality", &SOURCE_VIEW_JPEG_QUALITY.to_string());
     component("format_mode", options.format.as_str());
     component("chosen_format", chosen_format);
-    format!("{:x}", Sha256::digest(input.as_bytes()))
+    crate::hex::hex_lower(Sha256::digest(input.as_bytes()))
 }
 
 /// The persisted original-source binding map, deserialized and validated exactly as the full

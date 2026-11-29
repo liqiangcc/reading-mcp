@@ -132,7 +132,7 @@ fn checksum(payload: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(DIRECTORY_CURSOR_CHECKSUM_DOMAIN);
     hasher.update(payload);
-    format!("sha256:{:x}", hasher.finalize())
+    format!("sha256:{}", crate::hex::hex_lower(hasher.finalize()))
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -188,7 +188,10 @@ pub(crate) fn directory_manifest_hash<T: Serialize>(
     let mut hasher = Sha256::new();
     hasher.update(DIRECTORY_MANIFEST_DOMAIN);
     hasher.update(bytes);
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    Ok(format!(
+        "sha256:{}",
+        crate::hex::hex_lower(hasher.finalize())
+    ))
 }
 
 #[derive(Debug, Serialize, Deserialize)]

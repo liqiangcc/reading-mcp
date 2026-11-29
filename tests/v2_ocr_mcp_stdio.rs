@@ -225,7 +225,10 @@ async fn frozen_four_page_cold_and_restarted_warm_open_budgets() {
     let path = directory.path().join("public-F05.pdf");
     let raw = std::fs::read("tests/fixtures/scanned_pdf/pdf/F05.pdf").unwrap();
     std::fs::write(&path, &raw).unwrap();
-    let raw_hash = format!("sha256:{:x}", sha2::Sha256::digest(&raw));
+    let raw_hash = format!(
+        "sha256:{}",
+        reading_mcp::hex::hex_lower(sha2::Sha256::digest(&raw))
+    );
     let mut report = Vec::new();
     for trial in 0..5 {
         // Each cold run starts with a distinct absent persistent state. Warm
@@ -331,7 +334,10 @@ async fn scanned_pdf_stdio_locator_reads_original_page_after_server_restart() {
         std::fs::write(&path, &raw).unwrap();
         let blank_path = directory.path().join("public-F09.pdf");
         std::fs::copy("tests/fixtures/scanned_pdf/pdf/F09.pdf", &blank_path).unwrap();
-        let raw_hash = format!("sha256:{:x}", sha2::Sha256::digest(&raw));
+        let raw_hash = format!(
+            "sha256:{}",
+            reading_mcp::hex::hex_lower(sha2::Sha256::digest(&raw))
+        );
         let state = directory.path().join("state");
         let mut saved: Option<(Value, String, Value)> = None;
         // The 300-DPI RGB fixture decodes to about 26.1 MB. The explicit development

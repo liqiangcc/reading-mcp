@@ -49,7 +49,18 @@ use super::common::{content_hash, document_id, slugify, title_from_metadata};
 /// handles change only if its normalized text changed: a changed handle answers `stale_handle` with
 /// a `retry` when the remap can prove where the text is (#283), while a PDF whose text is identical
 /// keeps its handles (verified on CSAPP and Fama-French).
-pub const PDF_TEXT_EXTRACTION_VERSION: &str = "pdf-text-extraction/v7";
+///
+/// v7 -> v8 is the deploy-time bump for #293 (`cmf1`): a simple font whose `/Differences` array
+/// lopdf cannot fully resolve used to lose the whole array and decode every code with
+/// StandardEncoding, ignoring the `/ToUnicode` in the same dictionary. Such a font now decodes
+/// through its `/ToUnicode`, or through a tolerant glyph map (base encoding plus every name that
+/// resolves, unknown names skipped), and is left alone when that would only add U+FFFD. The same
+/// bytes extract to different text for exactly those fonts, so the bump keys the parsed cache and
+/// the stored open results and every older PDF re-extracts on first access. Its handles change
+/// only if its normalized text changed: a changed handle answers `stale_handle` with a `retry`
+/// when the remap can prove where the text is (#283), while a PDF whose text is identical keeps
+/// its handles.
+pub const PDF_TEXT_EXTRACTION_VERSION: &str = "pdf-text-extraction/v8";
 const MAX_PAGE_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const PDF_STRUCTURE_PROVENANCE_METADATA_KEY: &str = "pdf_structure_provenance";
 const PDF_STRUCTURE_NATIVE_TOC: &str = "native_toc";

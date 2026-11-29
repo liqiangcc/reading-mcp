@@ -553,7 +553,7 @@ async fn cite_returns_the_stored_locator_of_the_sentence() {
         paragraph_index: Some(1),
         sentence_index: Some(1),
         normalized_range: Some(NormalizedRangeDto { start: 0, end: 22 }),
-        segmentation_version: Some("text-segmentation/v3".into()),
+        segmentation_version: Some("text-segmentation/v4".into()),
         native_location: Some("markdown:line:1".into()),
     };
     assert_eq!(locator, expected_sentence);

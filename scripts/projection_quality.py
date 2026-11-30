@@ -3,7 +3,7 @@
 Consumes the canonical report emitted by tests/projection_boundary_engine.rs
 (production LayoutPdfParser with local OCR disabled + production EpubParser).
 Gold files define acceptance only; they never feed the parser. This scorer
-never splits sentences itself — it scores the Rust text-segmentation/v4
+never splits sentences itself — it scores the Rust text-segmentation/v5
 paragraph/sentence facts recorded in the report against frozen gold.
 
 Frozen thresholds (Issue #89):

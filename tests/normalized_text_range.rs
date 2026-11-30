@@ -173,7 +173,7 @@ async fn normalized_hash_rebuilds_from_persisted_canonical_document() {
 
 #[test]
 fn the_cite_locator_advertises_normalized_identity_and_coordinate_versions() {
-    assert_eq!(NORMALIZATION_VERSION, "reading-mcp-normalization/v11");
+    assert_eq!(NORMALIZATION_VERSION, "reading-mcp-normalization/v12");
     assert_eq!(
         NORMALIZED_DOCUMENT_HASH_VERSION,
         "normalized-document-hash/v3"

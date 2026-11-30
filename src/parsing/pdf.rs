@@ -60,7 +60,15 @@ use super::common::{content_hash, document_id, slugify, title_from_metadata};
 /// only if its normalized text changed: a changed handle answers `stale_handle` with a `retry`
 /// when the remap can prove where the text is (#283), while a PDF whose text is identical keeps
 /// its handles.
-pub const PDF_TEXT_EXTRACTION_VERSION: &str = "pdf-text-extraction/v8";
+///
+/// v8 -> v9 is the deploy-time bump for #302 (`pdx1`): a `/ToUnicode` map that names a control
+/// character (a broken map names U+0000 for the period glyph) used to publish that character into
+/// the text. At the decode choke point every C0 control except the five text whitespace characters
+/// now becomes a space, so the same bytes extract to different text for exactly those fonts. The
+/// bump keys the parsed cache and the stored open results and every older PDF re-extracts on first
+/// access. Its handles change only if its normalized text changed: a changed handle answers
+/// `stale_handle` with a `retry` when the remap can prove where the text is (#283).
+pub const PDF_TEXT_EXTRACTION_VERSION: &str = "pdf-text-extraction/v9";
 const MAX_PAGE_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const PDF_STRUCTURE_PROVENANCE_METADATA_KEY: &str = "pdf_structure_provenance";
 const PDF_STRUCTURE_NATIVE_TOC: &str = "native_toc";
@@ -87,10 +95,10 @@ const OCR_IMAGE_ONLY_MIN_RASTER_COVERAGE: f64 = 0.5;
 pub struct PdfParser;
 
 #[derive(Clone, Debug, PartialEq)]
-struct PageText {
-    number: u32,
-    text: String,
-    chunks: Vec<String>,
+pub(super) struct PageText {
+    pub(super) number: u32,
+    pub(super) text: String,
+    pub(super) chunks: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -198,7 +206,7 @@ impl PdfParser {
         let (mut pages, extraction_errors) = {
             let mut prepared = super::pdf_text_repair::prepare_text_extraction(&pdf);
             let fallback_fonts = match prepared.as_mut() {
-                Some(copy) => super::pdf_text_repair::repair_fallback_fonts(copy),
+                Some(copy) => crate::parsing::pdf_text_repair::repair_fallback_fonts(copy),
                 None => super::pdf_text_repair::repair_fallback_fonts(&mut pdf),
             };
             #[cfg(test)]
@@ -211,6 +219,11 @@ impl PdfParser {
             drop(prepared);
             extracted
         };
+        // Page furniture (page numbers, running heads, masked date/volume footers, arXiv
+        // margin stamps) is dropped here, once per document and before every consumer of the
+        // page text: the scan verdict, the heading inference and the section builders all read
+        // the cleaned pages.
+        super::pdf_furniture::remove_page_furniture(&mut pages);
         // The two conditions must hold together: almost no text for the page
         // count, and pages that are actually painted by raster images. A text
         // PDF with a cover, a blank page or a figures appendix fails the second.
@@ -353,6 +366,27 @@ impl Parser for PdfParser {
     }
 }
 
+/// The page text as the reader sees it: trimmed, with the ligature code points a font's encoding
+/// can map to expanded to their letters (U+FB03 `ﬃ` → `ffi`), so `search("efficient")` finds the word a
+/// CFF Computer Modern page sets with a single glyph. EPUB text never passes through here.
+fn normalize_pdf_text(value: &str) -> String {
+    let trimmed = value.trim();
+    if !trimmed
+        .chars()
+        .any(|character| pdf_ligature(character).is_some())
+    {
+        return trimmed.to_string();
+    }
+    let mut expanded = String::with_capacity(trimmed.len() + 8);
+    for character in trimmed.chars() {
+        match pdf_ligature(character) {
+            Some(letters) => expanded.push_str(letters),
+            None => expanded.push(character),
+        }
+    }
+    expanded
+}
+
 #[cfg(test)]
 fn extract_page_texts(pdf: &LopdfDocument, page_numbers: &[u32]) -> (Vec<PageText>, Vec<String>) {
     // The production repairs, applied to a copy so the caller keeps the tree it asserted on.
@@ -417,24 +451,6 @@ fn extract_page_texts_raw(
     }
 
     (pages, errors)
-}
-
-fn normalize_pdf_text(value: &str) -> String {
-    let trimmed = value.trim();
-    if !trimmed
-        .chars()
-        .any(|character| pdf_ligature(character).is_some())
-    {
-        return trimmed.to_string();
-    }
-    let mut expanded = String::with_capacity(trimmed.len() + 8);
-    for character in trimmed.chars() {
-        match pdf_ligature(character) {
-            Some(letters) => expanded.push_str(letters),
-            None => expanded.push(character),
-        }
-    }
-    expanded
 }
 
 /// The letters a ligature code point of the `Alphabetic Presentation Forms` block stands for.

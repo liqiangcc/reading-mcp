@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use lopdf::content::Content;
+use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document as LopdfDocument, Encoding, Error, Object, ObjectId, Result};
 
 /// lopdf's long-standing word-gap threshold, in thousandths of a text-space unit. A negative
@@ -265,7 +265,7 @@ fn extract_text_chunks_from_page<'a>(
 
     let mut current_encoding = None;
     let mut current_text = String::new();
-    let mut whitespace_tail = false;
+    let mut tail = TextTail::default();
     for operation in &content.operations {
         match operation.operator.as_ref() {
             "Tf" => {
@@ -282,49 +282,39 @@ fn extract_text_chunks_from_page<'a>(
                     }
                 };
                 if !current_text.is_empty() {
+                    tail.before_flush(&mut current_text);
+                }
+                if !current_text.is_empty() {
                     chunks.push(Ok(std::mem::take(&mut current_text)));
                 }
             }
             "Tj" | "TJ" => {
                 if let Some(encoding) = current_encoding
-                    && let Err(error) = collect_text(
-                        &mut current_text,
-                        encoding,
-                        &operation.operands,
-                        &mut whitespace_tail,
-                    )
+                    && let Err(error) =
+                        collect_text(&mut current_text, encoding, &operation.operands, &mut tail)
                 {
                     chunks.push(Err(error));
                 }
             }
             "'" => {
                 if let Some(encoding) = current_encoding {
-                    if !current_text.ends_with('\n') {
-                        current_text.push('\n');
-                        whitespace_tail = true;
-                    }
-                    if let Err(error) = collect_text(
-                        &mut current_text,
-                        encoding,
-                        &operation.operands,
-                        &mut whitespace_tail,
-                    ) {
+                    tail.new_line(&mut current_text);
+                    if let Err(error) =
+                        collect_text(&mut current_text, encoding, &operation.operands, &mut tail)
+                    {
                         chunks.push(Err(error));
                     }
                 }
             }
             "\"" => {
                 if let Some(encoding) = current_encoding {
-                    if !current_text.ends_with('\n') {
-                        current_text.push('\n');
-                        whitespace_tail = true;
-                    }
+                    tail.new_line(&mut current_text);
                     if let Some(string_operand) = operation.operands.get(2)
                         && let Err(error) = collect_text(
                             &mut current_text,
                             encoding,
                             std::slice::from_ref(string_operand),
-                            &mut whitespace_tail,
+                            &mut tail,
                         )
                     {
                         chunks.push(Err(error));
@@ -332,9 +322,13 @@ fn extract_text_chunks_from_page<'a>(
                 }
             }
             "T*" | "ET" if !current_text.ends_with('\n') => {
-                current_text.push('\n');
-                whitespace_tail = true;
+                tail.new_line(&mut current_text);
             }
+            // The pen moves without drawing: a `TJ` array boundary before a move to a new line
+            // separates two runs the page really sets apart (`0 -13.549 Td`), so the space is
+            // kept; a move that only advances on the same line continues the run.
+            "Td" | "TD" => tail.pen_moved(operation),
+            "Tm" => tail.text_matrix(operation),
             _ => {}
         }
     }
@@ -344,22 +338,187 @@ fn extract_text_chunks_from_page<'a>(
     Ok(chunks)
 }
 
+/// Where one page's text currently ends, and what the walk owes the run that follows.
+///
+/// A `TJ` array boundary and a large negative `TJ` adjustment both separate two runs in the
+/// content stream, but whether the page really draws a space there depends on the characters on
+/// either side - and the next run, which supplies them, may sit in a later array, a later font or
+/// a later chunk. So the walk records the gap and resolves it when the next run arrives, instead
+/// of writing a space it may have to take back.
+#[derive(Default)]
+struct TextTail {
+    /// The text ends in whitespace, so a gap needs no space of its own.
+    whitespace: bool,
+    /// The walk owes a space before the next run.
+    pending_gap: bool,
+    /// The text ends in a space the walk wrote at a `TJ` array boundary and has not decided yet:
+    /// a `Td` may have moved the pen (a word gap) or the run may continue a number
+    /// (`0.5%`, `10−12`), and only the next run's first character says which.
+    separator: bool,
+    /// The page moved the pen to a new line after that boundary, so a run that starts with a digit
+    /// after a number's punctuation is a new block (`Theorem 4.2.` then `4.5.2`), not the rest of
+    /// the number.
+    new_line_move: bool,
+    /// Where the last `Tm` put the pen, so the next one can tell an advance on the same baseline
+    /// (`0.5` set run by run) from a new line. `None` once another operator moves the pen.
+    matrix: Option<(f64, f64)>,
+    /// The last two characters the walk wrote, ignoring an undecided separator: a `Tf` flush
+    /// moves the run that decides it into a fresh chunk, so the text itself no longer holds them.
+    last: [Option<char>; 2],
+}
+
+impl TextTail {
+    /// Ends the line: a `'`, `"`, `T*` or `ET` moves to a new one.
+    fn new_line(&mut self, text: &mut String) {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        self.whitespace = true;
+        self.separator = false;
+        self.matrix = None;
+        self.record("\n");
+    }
+
+    /// The gap that just ended is a word gap the walk owes the next run.
+    fn owe_gap(&mut self) {
+        // The separator's space is owed by this gap instead: `start_run` writes one space either
+        // way, and never a second one after a space the text already ends with.
+        self.pending_gap = true;
+        self.separator = false;
+        // A gap inside one array is a `TJ` adjustment: no positioning operator sits between the
+        // two runs, so an earlier move to a new line says nothing about this gap.
+        self.new_line_move = false;
+    }
+
+    /// The `TJ` array that just ended separates its run from the next one: a `Td` between them may
+    /// have moved the pen, so the space is written here and taken back at the next run if it turns
+    /// out to sit inside a number.
+    fn end_array(&mut self, text: &mut String) {
+        text.push(' ');
+        self.whitespace = true;
+        self.pending_gap = false;
+        self.separator = true;
+        self.new_line_move = false;
+    }
+
+    /// A `Td`/`TD` moves the pen without drawing. `pdfTeX` writes the advance of an intra-line move
+    /// as a positive `dx` (`23.031 0 Td`, the period of `0.5`) and the return to the margin of a
+    /// new line as a `dx` of zero or less (`0 -13.549 Td`), so only the latter separates blocks.
+    fn pen_moved(&mut self, operation: &Operation) {
+        self.matrix = None;
+        let dx = operation.operands.first().and_then(number);
+        if !matches!(dx, Some(dx) if dx > 0.0) {
+            self.new_line_move = true;
+        }
+    }
+
+    /// `Tm` sets the text matrix outright. Some producers place every run with one (`0.98 0 0 1
+    /// 315.088 176.898 Tm` for the `9` of `0.9`), so the run continues the line when the matrix
+    /// keeps the baseline and moves the pen to the right.
+    fn text_matrix(&mut self, operation: &Operation) {
+        let x = operation.operands.get(4).and_then(number);
+        let y = operation.operands.get(5).and_then(number);
+        let (Some(x), Some(y)) = (x, y) else {
+            self.new_line_move = true;
+            self.matrix = None;
+            return;
+        };
+        let advanced = self
+            .matrix
+            .is_some_and(|(last_x, last_y)| last_y == y && x > last_x);
+        if !advanced {
+            self.new_line_move = true;
+        }
+        self.matrix = Some((x, y));
+    }
+
+    /// A `Tf` is about to flush the text into a chunk. The undecided separator goes with the
+    /// chunk's last character, but the run that follows it is decoded into the next chunk, so the
+    /// decision moves there: the space is taken out now and owed to that run instead.
+    fn before_flush(&mut self, text: &mut String) {
+        if self.separator && text.ends_with(' ') {
+            text.pop();
+            self.whitespace = text.chars().next_back().is_some_and(char::is_whitespace);
+        }
+    }
+
+    /// Starts the next run, with the space it is owed unless the gap falls inside a word: between
+    /// two CJK characters, or inside a number (`0.5%`, `10−12`).
+    fn start_run(&mut self, text: &mut String, decoded: &str) {
+        if decoded.is_empty() {
+            return;
+        }
+        if self.separator {
+            self.separator = false;
+            if text.ends_with(' ') {
+                if self.inside_number(decoded) {
+                    text.pop();
+                    self.whitespace = text.chars().next_back().is_some_and(char::is_whitespace);
+                }
+            } else if !self.whitespace
+                && !starts_with_whitespace(decoded)
+                && !self.inside_number(decoded)
+            {
+                text.push(' ');
+            }
+        }
+        if self.pending_gap {
+            if !self.whitespace
+                && !starts_with_whitespace(decoded)
+                && !self.joins_two_cjk(decoded)
+                && !self.inside_number(decoded)
+            {
+                text.push(' ');
+            }
+            self.pending_gap = false;
+        }
+        text.push_str(decoded);
+        self.whitespace = decoded.chars().next_back().is_some_and(char::is_whitespace);
+        self.record(decoded);
+    }
+
+    /// The gap falls between two CJK characters, which is never a word boundary.
+    fn joins_two_cjk(&self, decoded: &str) -> bool {
+        self.last[1].is_some_and(is_cjk) && decoded.chars().next().is_some_and(is_cjk)
+    }
+
+    /// The gap falls inside a number, which is never a word boundary either.
+    fn inside_number(&self, decoded: &str) -> bool {
+        joins_number_punctuation(
+            self.last[1],
+            self.last[0],
+            decoded.chars().next(),
+            self.new_line_move,
+        )
+    }
+
+    /// Keeps the last two characters the walk wrote.
+    fn record(&mut self, text: &str) {
+        let mut reversed = text.chars().rev();
+        match (reversed.next(), reversed.next()) {
+            (Some(last), Some(before)) => self.last = [Some(before), Some(last)],
+            (Some(last), None) => self.last = [self.last[1], Some(last)],
+            (None, _) => {}
+        }
+    }
+}
+
 fn collect_text(
     text: &mut String,
     encoding: &ResolvedEncoding<'_>,
     operands: &[Object],
-    whitespace_tail: &mut bool,
+    tail: &mut TextTail,
 ) -> Result<()> {
     for operand in operands {
         match operand {
             Object::String(bytes, _) => {
-                encoding.write_text(bytes, text)?;
-                refresh_whitespace_tail(text, whitespace_tail);
+                let mut decoded = String::new();
+                encoding.write_text(bytes, &mut decoded)?;
+                tail.start_run(text, &decoded);
             }
             Object::Array(array) => {
-                collect_array_text(text, encoding, array, whitespace_tail)?;
-                text.push(' ');
-                *whitespace_tail = true;
+                collect_array_text(text, encoding, array, tail)?;
+                tail.end_array(text);
             }
             _ => {}
         }
@@ -371,37 +530,24 @@ fn collect_array_text(
     text: &mut String,
     encoding: &ResolvedEncoding<'_>,
     operands: &[Object],
-    whitespace_tail: &mut bool,
+    tail: &mut TextTail,
 ) -> Result<()> {
-    let mut pending_word_gap = false;
     for operand in operands {
         match operand {
             Object::String(bytes, _) => {
                 let mut decoded = String::new();
                 encoding.write_text(bytes, &mut decoded)?;
-                if pending_word_gap && !decoded.is_empty() {
-                    if !*whitespace_tail
-                        && !starts_with_whitespace(&decoded)
-                        && !joins_two_cjk(text, &decoded)
-                    {
-                        text.push(' ');
-                    }
-                    pending_word_gap = false;
-                }
-                text.push_str(&decoded);
-                refresh_whitespace_tail(text, whitespace_tail);
+                tail.start_run(text, &decoded);
             }
             Object::Array(array) => {
-                collect_array_text(text, encoding, array, whitespace_tail)?;
-                text.push(' ');
-                *whitespace_tail = true;
-                pending_word_gap = false;
+                collect_array_text(text, encoding, array, tail)?;
+                tail.end_array(text);
             }
             Object::Integer(adjustment) if *adjustment < -TJ_WORD_GAP_THRESHOLD as i64 => {
-                pending_word_gap = !*whitespace_tail;
+                tail.owe_gap();
             }
             Object::Real(adjustment) if *adjustment < -TJ_WORD_GAP_THRESHOLD => {
-                pending_word_gap = !*whitespace_tail;
+                tail.owe_gap();
             }
             _ => {}
         }
@@ -409,11 +555,46 @@ fn collect_array_text(
     Ok(())
 }
 
-/// Whether the gap that just ended falls between two CJK characters, which is never a word
-/// boundary. CJK fonts routinely encode justification and compressed punctuation as large
-/// negative `TJ` adjustments (-250, -500), so `中文字` must not become `中 文 字`.
-fn joins_two_cjk(text: &str, decoded: &str) -> bool {
-    text.chars().next_back().is_some_and(is_cjk) && decoded.chars().next().is_some_and(is_cjk)
+/// Whether the gap that just ended falls inside a number, which is never a word boundary: `0.5%`
+/// and `10−12` are one token, and pdfTeX writes the side bearing of the period and of the minus as
+/// a large negative `TJ` adjustment (or sets the period in another font, so the gap is a `TJ` array
+/// boundary), so the gap must not become a space.
+///
+/// Only a `TJ` gap is suppressed; a real space character in the text is kept (`3 . The` stays
+/// apart). A sentence-final `5. Next` keeps the space before the next word because the character
+/// after the gap is not a digit. And the punctuation on the left counts only when it already sits
+/// next to a digit (`0.5`, `10−12`) and the page did not move the pen between the two runs: a
+/// period that ends a word, a sentence or a heading is not inside a number, so `Fig. 3`,
+/// `… at all. 1` and `Theorem 4.2.` followed by `4.5.2` keep their space.
+fn joins_number_punctuation(
+    previous: Option<char>,
+    before_previous: Option<char>,
+    next: Option<char>,
+    new_line_move: bool,
+) -> bool {
+    let (Some(previous), Some(next)) = (previous, next) else {
+        return false;
+    };
+    if previous.is_ascii_digit() {
+        return is_number_punctuation(next);
+    }
+    // The punctuation is on the left: it is inside a number only when it already sits next to a
+    // digit (`0.5`, `10−12`) and the page did not move the pen between the two runs. A period that
+    // ends a word, a sentence or a heading is not inside a number, so `Fig. 3`, `… at all. 1` and
+    // `Theorem 4.2.` / `4.5.2` keep their space.
+    !new_line_move
+        && is_number_punctuation(previous)
+        && next.is_ascii_digit()
+        && before_previous.is_some_and(|character| character.is_ascii_digit())
+}
+
+/// The punctuation a number carries inside itself: a decimal point or a thousands separator, a
+/// ratio, a percentage, or a sign, plus the maths comparisons pdfTeX sets around a number.
+fn is_number_punctuation(character: char) -> bool {
+    matches!(
+        character,
+        '.' | ',' | ':' | ';' | '%' | '\u{2212}' | '+' | '=' | '<' | '>'
+    )
 }
 
 /// CJK script and CJK-set punctuation: an ideograph (including the extension blocks), a kana,
@@ -440,9 +621,12 @@ fn is_cjk(character: char) -> bool {
     )
 }
 
-fn refresh_whitespace_tail(text: &str, whitespace_tail: &mut bool) {
-    if let Some(last) = text.chars().last() {
-        *whitespace_tail = last.is_whitespace();
+/// A `Td`/`TD`/`Tm` operand as a number, when it is one.
+fn number(object: &Object) -> Option<f64> {
+    match object {
+        Object::Integer(value) => Some(*value as f64),
+        Object::Real(value) => Some(*value as f64),
+        _ => None,
     }
 }
 
@@ -456,12 +640,11 @@ mod tests {
 
     fn winansi_text(operands: Vec<Object>) -> String {
         let mut text = String::new();
-        let mut whitespace_tail = false;
         collect_text(
             &mut text,
             &ResolvedEncoding::plain(Encoding::SimpleEncoding(b"WinAnsiEncoding")),
             &operands,
-            &mut whitespace_tail,
+            &mut TextTail::default(),
         )
         .expect("WinAnsi text decodes");
         text
@@ -469,12 +652,11 @@ mod tests {
 
     fn ucs2_text(operands: Vec<Object>) -> String {
         let mut text = String::new();
-        let mut whitespace_tail = false;
         collect_text(
             &mut text,
             &ResolvedEncoding::plain(Encoding::SimpleEncoding(b"UniGB-UCS2-H")),
             &operands,
-            &mut whitespace_tail,
+            &mut TextTail::default(),
         )
         .expect("UCS-2 text decodes");
         text
@@ -555,6 +737,259 @@ mod tests {
             ])),
             "Log processing "
         );
+    }
+
+    /// `0.5%`: the gap pdfTeX writes for the period's side bearing is not a word gap.
+    #[test]
+    fn a_real_gap_between_a_digit_and_a_decimal_point_gets_no_space() {
+        assert_eq!(
+            winansi_text(tj(vec![
+                literal_ascii("0"),
+                Object::Real(-40.0),
+                literal_ascii("."),
+                Object::Real(-40.0),
+                literal_ascii("5%"),
+            ])),
+            "0.5% "
+        );
+    }
+
+    /// `10−12` (U+2212): both gaps around the minus are suppressed.
+    #[test]
+    fn an_integer_gap_around_a_minus_gets_no_space() {
+        assert_eq!(
+            ucs2_text(tj(vec![
+                literal_ucs2("10"),
+                Object::Integer(-120),
+                literal_ucs2("\u{2212}"),
+                Object::Integer(-120),
+                literal_ucs2("12"),
+            ])),
+            "10\u{2212}12 "
+        );
+    }
+
+    /// The rule is for a `TJ` gap only: real spaces around a number's punctuation stay.
+    #[test]
+    fn real_spaces_around_a_period_are_kept() {
+        assert_eq!(
+            winansi_text(tj(vec![
+                literal_ascii("3 "),
+                Object::Real(-314.006),
+                literal_ascii(". The"),
+            ])),
+            "3 . The "
+        );
+    }
+
+    /// A sentence-final number keeps the space before the next word: the character after the gap
+    /// is a letter, not a digit.
+    #[test]
+    fn a_sentence_final_number_keeps_the_space_before_the_next_word() {
+        assert_eq!(
+            winansi_text(tj(vec![
+                literal_ascii("5."),
+                Object::Real(-314.006),
+                literal_ascii("Next"),
+            ])),
+            "5. Next "
+        );
+    }
+
+    /// pdfTeX sets the period of `$0.5\%$` in another font, so the `TJ` array boundary falls
+    /// between the digit and the period; that boundary is not a word gap either.
+    #[test]
+    fn an_array_boundary_between_a_digit_and_a_decimal_point_gets_no_space() {
+        assert_eq!(
+            winansi_text(vec![
+                Object::Array(vec![literal_ascii("is 0")]),
+                Object::Array(vec![literal_ascii(".")]),
+                Object::Array(vec![literal_ascii("5%")]),
+            ]),
+            "is 0.5% "
+        );
+    }
+
+    /// The same boundary between two words is the word gap a `Td` between the arrays moved the
+    /// pen for.
+    #[test]
+    fn an_array_boundary_between_two_words_keeps_its_space() {
+        assert_eq!(
+            winansi_text(vec![
+                Object::Array(vec![literal_ascii("economic")]),
+                Object::Array(vec![literal_ascii("growth")]),
+            ]),
+            "economic growth "
+        );
+        assert_eq!(
+            winansi_text(vec![
+                Object::Array(vec![literal_ascii("5.")]),
+                Object::Array(vec![literal_ascii("Next")]),
+            ]),
+            "5. Next "
+        );
+    }
+
+    /// A period that ends a word is not inside a number: `Fig. 3` and a page number after a
+    /// sentence keep their space.
+    #[test]
+    fn a_period_after_a_word_keeps_the_space_before_a_digit() {
+        assert_eq!(
+            winansi_text(tj(vec![
+                literal_ascii("Fig."),
+                Object::Real(-314.006),
+                literal_ascii("3"),
+            ])),
+            "Fig. 3 "
+        );
+        assert_eq!(
+            winansi_text(vec![
+                Object::Array(vec![literal_ascii("at all.")]),
+                Object::Array(vec![literal_ascii("1")]),
+            ]),
+            "at all. 1 "
+        );
+    }
+
+    fn move_to(x: f32, y: f32) -> Operation {
+        Operation::new("Td", vec![Object::Real(x), Object::Real(y)])
+    }
+
+    /// A move to a new line between two arrays is a new block: a heading that starts with a
+    /// number stays apart from the sentence before it.
+    #[test]
+    fn a_boundary_after_a_move_to_a_new_line_keeps_the_space() {
+        for operation in [
+            move_to(0.0, -13.549),
+            move_to(-155.251, -12.951),
+            Operation::new(
+                "Tm",
+                vec![
+                    Object::Real(1.0),
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(1.0),
+                    Object::Real(72.0),
+                    Object::Real(700.0),
+                ],
+            ),
+        ] {
+            let mut tail = TextTail::default();
+            let mut text = String::new();
+            tail.start_run(&mut text, "verifying Theorem 4.2.");
+            tail.end_array(&mut text);
+            match operation.operator.as_ref() {
+                "Tm" => tail.text_matrix(&operation),
+                _ => tail.pen_moved(&operation),
+            }
+            tail.start_run(&mut text, "4.5.2 Heavy-tailed outcome");
+            assert_eq!(text, "verifying Theorem 4.2. 4.5.2 Heavy-tailed outcome");
+        }
+    }
+
+    fn place(x: f32, y: f32) -> Operation {
+        Operation::new(
+            "Tm",
+            vec![
+                Object::Real(1.0),
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(1.0),
+                Object::Real(x),
+                Object::Real(y),
+            ],
+        )
+    }
+
+    /// Some producers place every run with its own `Tm`: the `9` of `0.9` is one `3.0 176.898 Tm`
+    /// to the right of the period, on the same baseline.
+    #[test]
+    fn a_text_matrix_that_advances_on_the_baseline_joins_the_number() {
+        let mut tail = TextTail::default();
+        let mut text = String::new();
+        tail.text_matrix(&place(287.884, 176.898));
+        tail.start_run(&mut text, "we set \u{3b1} = 0");
+        tail.end_array(&mut text);
+        tail.text_matrix(&place(312.321, 176.898));
+        tail.start_run(&mut text, ".");
+        tail.end_array(&mut text);
+        tail.text_matrix(&place(315.088, 176.898));
+        tail.start_run(&mut text, "9 and");
+        assert_eq!(text, "we set \u{3b1} = 0.9 and");
+    }
+
+    /// A `Tm` on another baseline is a new block, and the run after it keeps its space.
+    #[test]
+    fn a_text_matrix_on_another_baseline_keeps_the_space() {
+        let mut tail = TextTail::default();
+        let mut text = String::new();
+        tail.text_matrix(&place(287.884, 176.898));
+        tail.start_run(&mut text, "verifying Theorem 4.2.");
+        tail.end_array(&mut text);
+        tail.text_matrix(&place(72.0, 160.0));
+        tail.start_run(&mut text, "4.5.2 Heavy-tailed outcome");
+        assert_eq!(text, "verifying Theorem 4.2. 4.5.2 Heavy-tailed outcome");
+    }
+
+    /// A move that only advances on the same line continues the number: the period of `0.5` is
+    /// set in another font, one `23.031 0 Td` further on.
+    #[test]
+    fn a_boundary_after_an_advance_on_the_same_line_joins_the_number() {
+        let mut tail = TextTail::default();
+        let mut text = String::new();
+        tail.start_run(&mut text, "we applied + 0");
+        tail.end_array(&mut text);
+        tail.pen_moved(&move_to(23.031, 0.0));
+        tail.start_run(&mut text, ".");
+        tail.end_array(&mut text);
+        tail.pen_moved(&move_to(3.0, 0.0));
+        tail.start_run(&mut text, "5\u{a8}g");
+        assert_eq!(text, "we applied + 0.5\u{a8}g");
+    }
+
+    /// A gap inside one array is not a new line, whatever move came before it: a letter-spaced
+    /// listing sets `4 2 . 5` as one `TJ`, and that is the number `42.5`.
+    #[test]
+    fn a_gap_inside_an_array_after_a_move_to_a_new_line_joins_the_number() {
+        let mut tail = TextTail::default();
+        let mut text = String::new();
+        collect_text(
+            &mut text,
+            &ResolvedEncoding::plain(Encoding::SimpleEncoding(b"WinAnsiEncoding")),
+            &tj(vec![literal_ascii("elapsed:")]),
+            &mut tail,
+        )
+        .expect("WinAnsi text decodes");
+        tail.pen_moved(&move_to(0.0, -12.0));
+        collect_text(
+            &mut text,
+            &ResolvedEncoding::plain(Encoding::SimpleEncoding(b"WinAnsiEncoding")),
+            &tj(vec![
+                literal_ascii("42"),
+                Object::Real(-320.0),
+                literal_ascii("."),
+                Object::Real(-320.0),
+                literal_ascii("5"),
+            ]),
+            &mut tail,
+        )
+        .expect("WinAnsi text decodes");
+        assert_eq!(text, "elapsed: 42.5 ");
+    }
+
+    /// The pen moves for a superscript too, but the number it continues is one token: `10` then
+    /// `−` then `12`.
+    #[test]
+    fn a_superscript_minus_after_a_positioning_operator_joins_the_number() {
+        let mut tail = TextTail::default();
+        let mut text = String::new();
+        tail.start_run(&mut text, "at a scale of 10");
+        tail.end_array(&mut text);
+        tail.pen_moved(&move_to(184.277, 3.959));
+        tail.start_run(&mut text, "\u{2212}");
+        tail.end_array(&mut text);
+        tail.start_run(&mut text, "12 in this model");
+        assert_eq!(text, "at a scale of 10\u{2212}12 in this model");
     }
 
     /// The CMap table is only a shortcut: a run it answers decodes to exactly
@@ -652,8 +1087,7 @@ mod tests {
     /// The text `collect_text` decodes `operands` to, through `encoding`.
     fn text_of(encoding: &ResolvedEncoding<'_>, operands: Vec<Object>) -> String {
         let mut text = String::new();
-        let mut whitespace_tail = false;
-        collect_text(&mut text, encoding, &operands, &mut whitespace_tail)
+        collect_text(&mut text, encoding, &operands, &mut TextTail::default())
             .expect("the text decodes");
         text
     }
@@ -721,21 +1155,16 @@ mod tests {
     #[test]
     fn a_gap_after_a_fragment_boundary_sees_the_previous_whitespace_tail() {
         let encoding = ResolvedEncoding::plain(Encoding::SimpleEncoding(b"WinAnsiEncoding"));
-        let mut whitespace_tail = false;
+        let mut tail = TextTail::default();
         let mut first = String::new();
-        collect_text(
-            &mut first,
-            &encoding,
-            &[literal_ascii("Log ")],
-            &mut whitespace_tail,
-        )
-        .expect("first fragment decodes");
+        collect_text(&mut first, &encoding, &[literal_ascii("Log ")], &mut tail)
+            .expect("first fragment decodes");
         let mut second = String::new();
         collect_text(
             &mut second,
             &encoding,
             &tj(vec![Object::Real(-314.006), literal_ascii("processing")]),
-            &mut whitespace_tail,
+            &mut tail,
         )
         .expect("second fragment decodes");
         assert_eq!(first + &second, "Log processing ");

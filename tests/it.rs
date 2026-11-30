@@ -166,6 +166,9 @@ mod pdf7e_guard_document_names;
 #[path = "pdf7f_caption_second_line.rs"]
 mod pdf7f_caption_second_line;
 
+#[path = "pdf8a_exact_strings.rs"]
+mod pdf8a_exact_strings;
+
 #[path = "pdf_abstract_front_matter.rs"]
 mod pdf_abstract_front_matter;
 

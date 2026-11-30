@@ -366,8 +366,25 @@ impl Parser for PdfParser {
     }
 }
 
+/// The page text as the reader sees it: trimmed, with the ligature code points a font's encoding
+/// can map to expanded to their letters (U+FB03 `ﬃ` → `ffi`), so `search("efficient")` finds the word a
+/// CFF Computer Modern page sets with a single glyph. EPUB text never passes through here.
 fn normalize_pdf_text(value: &str) -> String {
-    value.trim().to_string()
+    let trimmed = value.trim();
+    if !trimmed
+        .chars()
+        .any(|character| pdf_ligature(character).is_some())
+    {
+        return trimmed.to_string();
+    }
+    let mut expanded = String::with_capacity(trimmed.len() + 8);
+    for character in trimmed.chars() {
+        match pdf_ligature(character) {
+            Some(letters) => expanded.push_str(letters),
+            None => expanded.push(character),
+        }
+    }
+    expanded
 }
 
 #[cfg(test)]
@@ -434,6 +451,26 @@ fn extract_page_texts_raw(
     }
 
     (pages, errors)
+}
+
+/// The letters a ligature code point of the `Alphabetic Presentation Forms` block stands for.
+///
+/// A font whose `/ToUnicode` CMap or resolvable `/Differences` names a ligature glyph decodes
+/// it to U+FB00–U+FB06, so a CFF Computer Modern `ffi` reaches the reader as U+FB03 and
+/// `search("efficient")` finds nothing while `search("eﬃcient")` finds the line. Expanding the
+/// code point in the PDF text path gives the reader and the search index the letters the glyph
+/// draws; EPUB text is left exactly as the book wrote it.
+fn pdf_ligature(character: char) -> Option<&'static str> {
+    Some(match character {
+        '\u{fb00}' => "ff",
+        '\u{fb01}' => "fi",
+        '\u{fb02}' => "fl",
+        '\u{fb03}' => "ffi",
+        '\u{fb04}' => "ffl",
+        '\u{fb05}' => "\u{17f}t",
+        '\u{fb06}' => "st",
+        _ => return None,
+    })
 }
 
 /// How many periods a run needs before it is a dot leader or a maths ellipsis.
@@ -2778,6 +2815,69 @@ mod tests {
     /// PDF-6c: the normaliser over one page of one chunk.
     fn normalized_dot_runs(value: &str) -> String {
         normalized_page_text(&[value.to_string()]).0
+    }
+
+    /// Every code point of the `Alphabetic Presentation Forms` block expands to the letters its
+    /// glyph draws.
+    #[test]
+    fn every_ligature_code_point_becomes_its_letters() {
+        for (ligature, letters) in [
+            ("\u{fb00}", "ff"),
+            ("\u{fb01}", "fi"),
+            ("\u{fb02}", "fl"),
+            ("\u{fb03}", "ffi"),
+            ("\u{fb04}", "ffl"),
+            ("\u{fb05}", "\u{17f}t"),
+            ("\u{fb06}", "st"),
+        ] {
+            assert_eq!(
+                normalize_pdf_text(&format!("a{ligature}b")),
+                format!("a{letters}b")
+            );
+        }
+        assert_eq!(normalize_pdf_text("e\u{fb03}cient"), "efficient");
+    }
+
+    /// Text without a ligature is trimmed and otherwise copied through byte for byte.
+    #[test]
+    fn text_without_a_ligature_is_only_trimmed() {
+        assert_eq!(normalize_pdf_text("  plain text  "), "plain text");
+        assert_eq!(normalize_pdf_text("\u{fb07}"), "\u{fb07}");
+    }
+
+    fn ligature_font(document: &mut LopdfDocument) -> ObjectId {
+        document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "ABCDEF+CMR10",
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![
+                    Object::Integer(65),
+                    Object::Name(b"ffi".to_vec()),
+                ],
+            },
+        })
+    }
+
+    /// A `/Differences` name lopdf resolves decodes to the ligature code point (U+FB03 here);
+    /// the page text and its chunk both carry the letters instead.
+    #[test]
+    fn a_ligature_code_point_in_a_page_becomes_its_letters() {
+        let mut document = LopdfDocument::with_version("1.5");
+        let font_id = ligature_font(&mut document);
+        add_page(
+            &mut document,
+            byte_text_operations("F1", b"e\x41cient"),
+            dictionary! { "Font" => dictionary! { "F1" => font_id } },
+        );
+        let pages = page_texts(&document);
+        assert_eq!(pages[0].text, "efficient");
+        assert!(
+            pages[0].chunks.iter().any(|chunk| chunk == "efficient"),
+            "chunks were {:?}",
+            pages[0].chunks
+        );
     }
 
     #[test]

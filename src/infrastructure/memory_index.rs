@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -7,7 +7,9 @@ use crate::application::ports::{
     ApplicationError, LEXICAL_TOKENIZER_VERSION, LexicalScanResult, LexicalSearchHit, SearchHit,
     SearchHitKind, SearchIndex,
 };
-use crate::domain::{Document, DocumentId, DocumentSegmentation, NormalizedDocumentHash};
+use crate::domain::{
+    Document, DocumentId, DocumentSegmentation, NormalizedDocumentHash, SectionId,
+};
 
 use super::lexical::{
     LexicalCandidate, LexicalQuery, MAX_SNIPPET_CHARS, build_lexical_candidates, compare_hits,
@@ -136,14 +138,33 @@ impl SearchIndex for InMemorySearchIndex {
                 .collect::<Vec<_>>();
             relaxed = true;
         }
-        // Every matching unit counts: a sentence, a paragraph no sentence belongs to, or a
-        // section title. A prose paragraph is already counted by its sentences.
-        let total = scored
+        // A paragraph copy is answered by the sentence that matched in it, so the copy is neither
+        // a retrievable hit nor a match: it would take a page slot from a unit the caller can read.
+        let matched_paragraphs: HashSet<(SectionId, usize)> = scored
             .iter()
-            .filter(|(candidate, _)| {
-                candidate.candidate_kind != SearchHitKind::Paragraph || !candidate.has_sentences
+            .filter(|(candidate, _)| candidate.candidate_kind == SearchHitKind::Sentence)
+            .filter_map(|(candidate, _)| {
+                candidate
+                    .text_locator
+                    .paragraph_index
+                    .map(|paragraph| (candidate.section_id.clone(), paragraph))
             })
-            .count();
+            .collect();
+        let scored = scored
+            .into_iter()
+            .filter(|(candidate, _)| {
+                candidate.candidate_kind != SearchHitKind::Paragraph
+                    || !candidate
+                        .text_locator
+                        .paragraph_index
+                        .is_some_and(|paragraph| {
+                            matched_paragraphs.contains(&(candidate.section_id.clone(), paragraph))
+                        })
+            })
+            .collect::<Vec<_>>();
+        // Every retrievable matching unit counts: a sentence, a paragraph no sentence of which
+        // matched, or a section title.
+        let total = scored.len();
         let mut hits = scored
             .into_iter()
             .map(|(candidate, score)| LexicalSearchHit {

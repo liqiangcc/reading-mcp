@@ -262,6 +262,9 @@ mod search_scan_parity_books;
 #[path = "search_scan_profile.rs"]
 mod search_scan_profile;
 
+#[path = "search_total_page_parity.rs"]
+mod search_total_page_parity;
+
 #[path = "sec3_single_source.rs"]
 mod sec3_single_source;
 

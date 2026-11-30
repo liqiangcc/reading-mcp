@@ -56,7 +56,7 @@ async fn in_memory_search_emits_truthful_section_paragraph_and_sentence_candidat
 
     let technical = search
         .execute(SearchDocumentCommand {
-            document_id: document.id,
+            document_id: document.id.clone(),
             query: "read-cursor/v2".into(),
             limit: 10,
         })
@@ -66,13 +66,43 @@ async fn in_memory_search_emits_truthful_section_paragraph_and_sentence_candidat
         technical
             .hits
             .iter()
-            .any(|hit| hit.candidate_kind == SearchCandidateKind::Paragraph)
+            .any(|hit| hit.candidate_kind == SearchCandidateKind::Sentence)
     );
+    // The prose paragraph's copy is answered by its matching sentence, so it is neither a hit nor
+    // a count: a caller paging through the hits never meets the same text twice.
     assert!(
-        technical
+        !technical
             .hits
             .iter()
-            .any(|hit| hit.candidate_kind == SearchCandidateKind::Sentence)
+            .any(|hit| hit.candidate_kind == SearchCandidateKind::Paragraph)
+    );
+    assert_eq!(
+        technical.total,
+        technical.hits.len(),
+        "the count is exactly the retrievable hits"
+    );
+
+    // A paragraph whose two tokens sit in different sentences is not answered by either sentence,
+    // so the paragraph itself is the hit and the count.
+    let spanning = search
+        .execute(SearchDocumentCommand {
+            document_id: document.id,
+            query: "first marker second marker".into(),
+            limit: 10,
+        })
+        .await
+        .expect("a query spanning two sentences");
+    assert!(
+        spanning
+            .hits
+            .iter()
+            .any(|hit| hit.candidate_kind == SearchCandidateKind::Paragraph),
+        "the paragraph that holds both tokens in different sentences is the hit: {spanning:?}"
+    );
+    assert_eq!(
+        spanning.total,
+        spanning.hits.len(),
+        "the spanning paragraph is counted"
     );
 }
 
@@ -371,7 +401,9 @@ async fn long_paragraph_snippet_is_centered_on_late_match() {
     paragraph.push_str("terminus ");
     paragraph.push_str(tail);
     paragraph.push('.');
-    document.root_sections[0].content = paragraph;
+    // A code block is streamed whole, so the paragraph itself is the hit: a prose paragraph's copy
+    // is answered by its sentence and is not a hit at all.
+    document.root_sections[0].content = format!("```text\n{paragraph}\n```");
 
     for index in [
         Arc::new(InMemorySearchIndex::default()) as Arc<dyn SearchIndex>,
@@ -588,7 +620,7 @@ fn fixture() -> Document {
             parent_id: None,
             title: "虚拟内存机制".into(),
             level: 1,
-            content: "地址空间隔离进程内存。页表把虚拟页映射到物理帧。\n\nUse read-cursor/v2 with std::sync::Arc safely.".into(),
+            content: "地址空间隔离进程内存。页表把虚拟页映射到物理帧。\n\nUse read-cursor/v2 with std::sync::Arc safely.\n\nThe first marker sits here. The second marker waits in the next sentence.".into(),
             location: Location {
                 section_path: vec!["虚拟内存机制".into()],
                 native_location: Some("markdown:#virtual-memory".into()),

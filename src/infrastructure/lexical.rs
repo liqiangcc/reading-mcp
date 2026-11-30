@@ -18,7 +18,11 @@ use crate::domain::{
 /// matching units and spreads a page's hits across sections (the best hit of every section first),
 /// which changes both the scan and the ranking, and #327 (`sr3`) adds the compacted phrase
 /// candidate.
-pub(crate) const LEXICAL_SEARCH_INDEX_VERSION: &str = "lexical-scan/v2";
+///
+/// v2 -> v3 is the deploy-time bump for #338 (`fxs1`): `total` counts the hits a caller can page
+/// through and a punctuated query's phrase bonus folds each punctuation run to its family, so both
+/// the candidate set and the ranking change.
+pub(crate) const LEXICAL_SEARCH_INDEX_VERSION: &str = "lexical-scan/v3";
 pub(crate) const MAX_SNIPPET_CHARS: usize = 320;
 
 #[derive(Clone, Debug)]

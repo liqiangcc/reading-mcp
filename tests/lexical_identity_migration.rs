@@ -37,7 +37,7 @@ async fn lexical_v4_state_is_dropped_and_search_scans_the_stored_text() {
             .await
             .expect("search the stored text");
         assert!(!hits.hits.is_empty());
-        assert_eq!(index.index_version(), "lexical-scan/v2");
+        assert_eq!(index.index_version(), "lexical-scan/v3");
     }
 
     let connection = Connection::open(&database).expect("inspect migrated metadata");

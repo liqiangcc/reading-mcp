@@ -16,6 +16,7 @@ mod ocr_worker_process;
 mod openapi;
 mod pdf;
 mod pdf_front_matter;
+mod pdf_furniture;
 mod pdf_layout;
 mod pdf_raster;
 mod pdf_text_extract;

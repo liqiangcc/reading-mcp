@@ -150,11 +150,34 @@ impl PageFragments {
 /// heading. Both pieces are already trimmed of their page furniture, so the test reads the
 /// prose, not the page number.
 fn page_break_separator(left: &str, right: &str) -> &'static str {
-    if continues_across_page_break(left, right) {
+    if continues_across_page_break(left, right) && join_keeps_paragraphs_eligible(left, right) {
         "\n"
     } else {
         "\n\n"
     }
+}
+
+/// The join must never manufacture a coarse verdict. Paragraph eligibility for fallback PDF
+/// prose is judged by the missing-space glue, doubled-token and bibliographic rules
+/// (`src/domain/segmentation.rs`), and merging two pages concentrates their extraction noise
+/// into one paragraph: two pages with two glue events each are both fine apart and coarse
+/// together. The rehearsal here mirrors the segmentation's own per-paragraph and per-sentence
+/// passes exactly (same counts, same thresholds, same exemptions): a join is allowed only when
+/// each side would stay sentence-eligible on its own and the merged text still would. When
+/// either side already carries enough noise to fail alone, the break keeps its blank line —
+/// the sentence across it was never going to reach the reader as sentences anyway.
+fn join_keeps_paragraphs_eligible(left: &str, right: &str) -> bool {
+    use crate::domain::segmentation_rehearsal as rehearsal;
+    if !rehearsal::paragraph_is_sentence_eligible(left)
+        || !rehearsal::paragraph_is_sentence_eligible(right)
+    {
+        return false;
+    }
+    let mut merged = String::with_capacity(left.len() + right.len() + 1);
+    merged.push_str(left);
+    merged.push('\n');
+    merged.push_str(right);
+    rehearsal::paragraph_is_sentence_eligible(&merged)
 }
 
 fn continues_across_page_break(left: &str, right: &str) -> bool {
@@ -1384,6 +1407,10 @@ fn build_toc_sections_inner(
                 // A real page break is the one place a sentence can continue: the piece ends
                 // its page, the next piece starts the next page, and the two are consecutive.
                 // A mid-page cut (a heading boundary) keeps the blank line it always had.
+                // Chained joins are not banned outright: the rehearsal in
+                // `join_keeps_paragraphs_eligible` refuses any merge that would manufacture a
+                // coarse paragraph, which is exactly the failure mode a ban would guard -
+                // while a clean long sentence may legitimately span three pages.
                 let separator = match previous_piece {
                     Some((previous_page, previous_text)) if page.number == previous_page + 1 => {
                         page_break_separator(previous_text.trim_end(), piece.trim_start())

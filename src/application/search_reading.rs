@@ -46,7 +46,8 @@ pub struct SearchReadingHit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchReadingResult {
     /// The number of units the query matches in the document — a sentence, a paragraph no
-    /// sentence belongs to, or a section title — not the size of this page.
+    /// sentence of which matched, or a section title — not the size of this page. It counts
+    /// exactly the hits this tool can return, so a page that is not cut by `limit` holds them all.
     pub total: usize,
     /// The sections named by the hits, in first-hit order: (section handle, title).
     pub sections: Vec<(String, String)>,
@@ -117,12 +118,14 @@ impl SearchReadingUseCase {
 
         let mut sections: Vec<(String, String)> = Vec::new();
         // Every returned hit with the section and paragraph it belongs to, so a paragraph hit that
-        // duplicates a sentence hit of the same paragraph can be dropped after the loop.
+        // duplicates a sentence hit of the same paragraph can be dropped after the loop. The scan
+        // already drops that copy before it fills a page (it is not a retrievable hit), so this is
+        // the guard for an index that reports the copy anyway.
         let mut pending: Vec<(SearchReadingHit, SectionId, Option<usize>)> = Vec::new();
         let mut sentence_paragraphs: Vec<(SectionId, usize)> = Vec::new();
         for hit in found.hits {
-            // A paragraph is streamed whole only when it has no sentences; a prose paragraph is
-            // already covered by its sentence hits, and its paragraph hit is dropped below.
+            // A paragraph copy is answered by the sentence that matched in it, so a prose
+            // paragraph's copy is dropped below when one of its sentences is a hit.
             let paragraph_index = hit.text_locator.paragraph_index;
             let sentence_index = hit.text_locator.sentence_index;
             match hit.candidate_kind {

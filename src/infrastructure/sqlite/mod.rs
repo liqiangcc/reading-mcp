@@ -2691,8 +2691,9 @@ impl SqliteTextUnitIndex {
     /// The scan's cache and thread count are the caller's: production passes
     /// [`ScanOptions::production`], and the differential tests pass the plain scan of R2c step 3.
     /// Each section keeps its best `limit` hits and `matches` counts every retrievable matching
-    /// unit (a sentence, or a paragraph no sentence belongs to), so a caller can report a true
-    /// match count and interleave hits across sections.
+    /// unit (a sentence, or a paragraph none of whose sentences matched), so a caller can report a
+    /// true match count and interleave hits across sections. A paragraph copy a matching sentence
+    /// already answers is neither a hit nor a count.
     pub(crate) async fn scan_lexical(
         &self,
         document_id: &DocumentId,
@@ -3095,7 +3096,7 @@ struct SectionScanner<'a> {
     pass: &'a ScanPass<'a>,
     hits: Vec<ScannedUnitHit>,
     /// Retrievable matching units this thread counted: every matching sentence, and every matching
-    /// paragraph no sentence belongs to.
+    /// paragraph none of whose sentences matched.
     matches: usize,
     timer: ScanTimer,
 }
@@ -3134,10 +3135,17 @@ impl<'a> SectionScanner<'a> {
                 .iter()
                 .map(|paragraph| (paragraph.start, paragraph.end)),
         ));
-        // The paragraph indexes a sentence belongs to, built only when a paragraph matches, so the
-        // match count can skip the paragraph copy of a unit its sentences already count.
-        let mut sentence_parents: Option<HashSet<usize>> = None;
-        let mut section_hits: Vec<ScannedUnitHit> = Vec::new();
+        // The paragraph hits wait here until the sentences of the section are scanned: a paragraph
+        // whose sentence matched is answered by that sentence, so its paragraph copy is neither a
+        // hit nor a match, and must not take a page slot from a unit that is retrievable.
+        let mut paragraph_hits: Vec<ScannedUnitHit> = Vec::new();
+        let mut sentence_hits: Vec<ScannedUnitHit> = Vec::new();
+        // How many paragraphs of this section matched on their own text. Counted without a cap, so
+        // the match count never depends on the page size; every paragraph a sentence matched in is
+        // one of them, so subtracting the set below leaves exactly the retrievable copies.
+        let mut matching_paragraphs = 0usize;
+        // The paragraphs of this section that have a matching sentence.
+        let mut matched_paragraphs: HashSet<usize> = HashSet::new();
 
         self.timer.begin();
         for paragraph in &layout.paragraphs {
@@ -3167,20 +3175,9 @@ impl<'a> SectionScanner<'a> {
                 continue;
             };
             self.timer.tally(|timings| timings.hits_pushed += 1);
-            // A paragraph sentences belong to is streamed sentence by sentence, so it is not a
-            // retrievable unit of its own and does not count as a match; its sentences do.
-            let parents = sentence_parents.get_or_insert_with(|| {
-                layout
-                    .sentences
-                    .iter()
-                    .map(|sentence| sentence.paragraph_index)
-                    .collect()
-            });
-            if !parents.contains(&paragraph.paragraph_index) {
-                self.matches += 1;
-            }
+            matching_paragraphs += 1;
             push_section_hit(
-                &mut section_hits,
+                &mut paragraph_hits,
                 self.pass.limit,
                 ScannedUnitHit {
                     section: section.section,
@@ -3226,8 +3223,9 @@ impl<'a> SectionScanner<'a> {
             };
             self.timer.tally(|timings| timings.hits_pushed += 1);
             self.matches += 1;
+            matched_paragraphs.insert(sentence.paragraph_index);
             push_section_hit(
-                &mut section_hits,
+                &mut sentence_hits,
                 self.pass.limit,
                 ScannedUnitHit {
                     section: section.section,
@@ -3240,6 +3238,18 @@ impl<'a> SectionScanner<'a> {
             );
         }
         self.timer.end(ScanPhase::Sentences);
+
+        // A paragraph hit is retrievable exactly when none of its sentences matched: that is the
+        // copy the search answers with, so it counts as a match too. Dropping it here, before the
+        // per-section bound, keeps a page of `limit` hits free of copies the caller would never see.
+        self.matches += matching_paragraphs.saturating_sub(matched_paragraphs.len());
+        let mut section_hits = sentence_hits;
+        for hit in paragraph_hits {
+            if matched_paragraphs.contains(&hit.paragraph_index) {
+                continue;
+            }
+            push_section_hit(&mut section_hits, self.pass.limit, hit);
+        }
 
         // Only the best `limit` hits of this section can ever be returned: diversity interleaving
         // takes the best hit per section first, so a hit beyond the section's own top `limit`

@@ -268,8 +268,10 @@ impl From<OutlineReadingResult> for OutlineView {
 /// The compact `search` answer: the match count, the sections the hits live in, and the hits.
 ///
 /// `total` is the number of units in the document the query matches — a sentence, a paragraph no
-/// sentence belongs to, or a section title — not the size of this page: a word occurring twice
-/// reads 2, a word occurring a thousand times reads 1000, however small `limit` is.
+/// sentence of which matched, or a section title — not the size of this page: a word occurring
+/// twice reads 2, a word occurring a thousand times reads 1000, however small `limit` is. It counts
+/// exactly the hits a caller can page through: a paragraph copy a matching sentence already
+/// answers is neither a hit nor a count.
 ///
 /// A hit is `[handle, snippet, kind]`. `handle` names the unit the match was found in and `kind`
 /// says which it is: `sentence`, `paragraph` (a list item, blockquote, code block or a paragraph

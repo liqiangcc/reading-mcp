@@ -855,10 +855,11 @@ mod locator_differential_tests {
                 "external measurement PDFs should exercise many handles"
             );
         } else {
-            // 42 since sgr1: the spaced decimal in `type1-builtin.pdf` (`0 .` + `5%`)
-            // is one sentence now, so the fixture set yields one handle fewer (was 43).
+            // 41 since fp1: a letterless fixture unit joins the sentence it belongs to,
+            // so the fixture set yields one handle fewer (42 since sgr1: the spaced decimal
+            // in `type1-builtin.pdf` (`0 .` + `5%`) merged one more; was 43 before that).
             assert_eq!(
-                compared, 42,
+                compared, 41,
                 "the committed fixtures plus cross-page case are deterministic"
             );
         }

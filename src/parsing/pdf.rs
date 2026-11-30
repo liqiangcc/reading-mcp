@@ -68,7 +68,16 @@ use super::common::{content_hash, document_id, slugify, title_from_metadata};
 /// bump keys the parsed cache and the stored open results and every older PDF re-extracts on first
 /// access. Its handles change only if its normalized text changed: a changed handle answers
 /// `stale_handle` with a `retry` when the remap can prove where the text is (#283).
-pub const PDF_TEXT_EXTRACTION_VERSION: &str = "pdf-text-extraction/v9";
+///
+/// v9 -> v10 is the deploy-time bump for the D4 PDF work: #318 (`pgf1`) drops page numbers,
+/// running heads, digit-masked footers and arXiv margin stamps from the extracted text, #333
+/// (`pdx1`) stops a word gap from becoming a space inside a number and expands the
+/// ff/fi/fl/ffi/ffl/ſt/st ligatures, and #335 (`pgf2`) joins two pages whose sentence continues
+/// across the break. The same bytes extract to different text for many PDFs, so the bump keys the
+/// parsed cache and the stored open results and every older PDF re-extracts on first access. Its
+/// handles change only if its normalized text changed: a changed handle answers `stale_handle`
+/// with a `retry` when the remap can prove where the text is (#283).
+pub const PDF_TEXT_EXTRACTION_VERSION: &str = "pdf-text-extraction/v10";
 const MAX_PAGE_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const PDF_STRUCTURE_PROVENANCE_METADATA_KEY: &str = "pdf_structure_provenance";
 const PDF_STRUCTURE_NATIVE_TOC: &str = "native_toc";

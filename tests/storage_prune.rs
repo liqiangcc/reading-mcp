@@ -95,7 +95,7 @@ fn seed_orphan_rows(connection: &Connection, orphan: &Document) {
         .execute(
             "INSERT INTO text_unit_documents_v2(
                 doc_key, document_id, content_hash, normalized_document_hash, segmentation_version)
-             VALUES (?1, ?2, ?3, 'nd:orphan', 'text-segmentation/v5')",
+             VALUES (?1, ?2, ?3, 'nd:orphan', 'text-segmentation/v6')",
             params![ORPHAN_DOC_KEY, orphan.id.0, orphan.content_hash.0],
         )
         .expect("text unit document row should be inserted");

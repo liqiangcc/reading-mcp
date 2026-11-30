@@ -903,7 +903,9 @@ fn paragraph_ranges(content: &str) -> Vec<NormalizedTextRange> {
     ranges
 }
 
-fn sentence_ranges(
+/// `pub(crate)` for the PDF page-break join's coarse-verdict rehearsal.
+#[doc(hidden)]
+pub(crate) fn sentence_ranges(
     text: &str,
     paragraph_range: NormalizedTextRange,
     pdf_sentence_rules: bool,
@@ -1807,7 +1809,9 @@ fn trim_trailing_whitespace(chars: &[char], mut end: usize) -> usize {
     end
 }
 
-fn classify_fallback_paragraph_content(text: &str) -> ParagraphContentClass {
+/// `pub(crate)` for the PDF page-break join's coarse-verdict rehearsal.
+#[doc(hidden)]
+pub(crate) fn classify_fallback_paragraph_content(text: &str) -> ParagraphContentClass {
     if looks_like_fenced_code(text) || looks_like_indented_code(text) {
         ParagraphContentClass::CodeBlock
     } else if looks_like_markdown_table(text) {
@@ -1885,7 +1889,9 @@ const CAPTION_TABLE_CAPTION_LINES: usize = 2;
 /// head or a line of prose above a caption is a paragraph the extractor merged around a figure, and
 /// calling the whole merge a table would hide its prose; a header row is a row of cells, and the
 /// caption under it belongs to the block.
-fn looks_like_caption_table_block(text: &str) -> bool {
+/// `pub(crate)` for the PDF page-break join's coarse-verdict rehearsal.
+#[doc(hidden)]
+pub(crate) fn looks_like_caption_table_block(text: &str) -> bool {
     let mut lines = text.lines().filter(|line| !line.trim().is_empty());
     let Some(first) = lines.next() else {
         return false;
@@ -2049,8 +2055,10 @@ pub fn looks_like_unreliable_fallback_text_unguarded(text: &str) -> bool {
 ///   `LLaMA`, `ArabicaQA`, `CodeLLaMA`.
 ///
 /// Only PDF prose may stop counting them; every other format keeps the guard byte for byte.
+/// `pub(crate)` for the PDF page-break join's coarse-verdict rehearsal.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FallbackGuardProfile {
+pub(crate) enum FallbackGuardProfile {
     /// Every format but PDF: the guard exactly as #139 wrote it.
     AllFormats,
     /// PDF fallback paragraphs: the two shapes above are not glue.
@@ -2097,8 +2105,14 @@ fn missing_space_glue_events(text: &str, guard: FallbackGuardProfile) -> usize {
 
 /// One pass over every junction. `repeated` is the PDF-only name exemption: `None` counts every
 /// junction, as every non-PDF format does. A segmentation passes the document's set (PDF-7e);
-/// judging one paragraph on its own passes that paragraph's set (PDF-6e/7c).
-fn count_glue_events(chars: &[char], pdf: bool, repeated: Option<&HashSet<String>>) -> usize {
+/// judging one paragraph on its own passes that paragraph's set (PDF-6e/7c). `pub(crate)` for
+/// the PDF page-break join: merging two pages must not manufacture a coarse verdict.
+#[doc(hidden)]
+pub(crate) fn count_glue_events(
+    chars: &[char],
+    pdf: bool,
+    repeated: Option<&HashSet<String>>,
+) -> usize {
     let mut events = 0usize;
     for index in 1..chars.len() {
         let previous = chars[index - 1];
@@ -2147,7 +2161,9 @@ fn count_glue_events(chars: &[char], pdf: bool, repeated: Option<&HashSet<String
 /// is about comes back in every sentence. A token is a maximal run of alphanumeric characters,
 /// the same tokenisation the measurement used, and it is counted once per paragraph - the text
 /// the guard is handed - in one pass, so the exemption stays O(paragraph).
-fn repeated_name_tokens(chars: &[char]) -> HashSet<String> {
+/// `pub(crate)` for the PDF page-break join's coarse-verdict rehearsal.
+#[doc(hidden)]
+pub(crate) fn repeated_name_tokens(chars: &[char]) -> HashSet<String> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     count_name_tokens(chars.iter().copied(), &mut counts);
     repeated_from_counts(counts)
@@ -2313,7 +2329,9 @@ fn uppercase_run_ending_at(chars: &[char], end: usize) -> usize {
 
 /// Extraction corruption that doubles every character ("NNoottee", "WWhhiillee"):
 /// an alphabetic token whose characters are almost entirely pairwise-doubled runs.
-fn contains_doubled_character_token(text: &str) -> bool {
+/// `pub(crate)` for the PDF page-break join's coarse-verdict rehearsal.
+#[doc(hidden)]
+pub(crate) fn contains_doubled_character_token(text: &str) -> bool {
     let chars = text.chars().collect::<Vec<_>>();
     let mut cursor = 0usize;
     while cursor < chars.len() {
@@ -2364,7 +2382,9 @@ fn token_is_pairwise_doubled(token: &[char]) -> bool {
 /// window must also carry one *strong* marker - a volume/number/pages word with its number, a
 /// DOI or URL, or a rights marker - unless the paragraph is short enough (a two-line header)
 /// that keeping it coarse costs almost nothing. Every other format keeps #139's density rule.
-fn has_bibliographic_metadata_run(text: &str, guard: FallbackGuardProfile) -> bool {
+/// `pub(crate)` for the PDF page-break join's coarse-verdict rehearsal.
+#[doc(hidden)]
+pub(crate) fn has_bibliographic_metadata_run(text: &str, guard: FallbackGuardProfile) -> bool {
     let markers = bibliographic_marker_counts(text, guard);
     if markers.len() < MIN_BIBLIOGRAPHIC_MARKERS {
         return false;
@@ -2464,7 +2484,9 @@ fn bibliographic_marker_counts(
 /// PDF-7d (#232): is this paragraph part of a references block, even when the section title does
 /// not say so? A line that is a references heading (`References`, `R EFERENCES`) or a numbered
 /// citation list with two strong markers is a bibliography, not a masthead.
-fn paragraph_is_references_block(text: &str, guard: FallbackGuardProfile) -> bool {
+/// `pub(crate)` for the PDF page-break join's coarse-verdict rehearsal.
+#[doc(hidden)]
+pub(crate) fn paragraph_is_references_block(text: &str, guard: FallbackGuardProfile) -> bool {
     text.lines().any(is_references_heading_line)
         || (opens_with_numbered_citation(text)
             && strong_marker_count(text, guard) >= MIN_REFERENCES_CITATION_STRONG_MARKERS)

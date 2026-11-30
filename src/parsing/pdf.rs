@@ -140,6 +140,149 @@ impl PageFragments {
     }
 }
 
+/// The separator between two consecutive pieces of one section: a blank line normally — every
+/// hard page break is at least a paragraph break in extracted PDF text — but a single line break
+/// when the pieces continue one sentence across the page break, because `paragraph_ranges`
+/// splits on blank lines and the blank line is the only thing cutting the sentence in two
+/// (pgf PR-2, MCP-82). The rule is deliberately textual, matching the census's detection: the
+/// left page's last line has no sentence terminal and the right page's first line starts a
+/// continuation — lower case, a closing bracket, a digit, or a CJK character that is not a
+/// heading. Both pieces are already trimmed of their page furniture, so the test reads the
+/// prose, not the page number.
+fn page_break_separator(left: &str, right: &str, open_paragraph: &str) -> &'static str {
+    if continues_across_page_break(left, right)
+        && join_keeps_paragraphs_eligible(open_paragraph, right)
+    {
+        "\n"
+    } else {
+        "\n\n"
+    }
+}
+
+/// The join must never manufacture a coarse verdict. Paragraph eligibility for fallback PDF
+/// prose is judged by the missing-space glue, doubled-token and bibliographic rules
+/// (`src/domain/segmentation.rs`), and merging pages concentrates their extraction noise into
+/// one paragraph: two pages with two glue events each are both fine apart and coarse together.
+/// The rehearsal mirrors the segmentation's own per-paragraph and per-sentence passes exactly
+/// (same counts, same thresholds, same exemptions) on the paragraph the join would actually
+/// produce: `left` is the whole open paragraph so far, not only the previous page, so a chain
+/// of individually clean joins cannot add up to a coarse paragraph — the verdict of the final
+/// paragraph is the verdict of the last rehearsal. The merged paragraph must stay
+/// sentence-eligible, full stop: joining an already-coarse piece with a clean one is not
+/// neutral, because the merge drags the clean side's text into the coarse unit, and when both
+/// sides are already coarse the reader gains nothing either way. Otherwise the break keeps its
+/// blank line.
+fn join_keeps_paragraphs_eligible(left: &str, right: &str) -> bool {
+    use crate::domain::segmentation_rehearsal as rehearsal;
+    let mut merged = String::with_capacity(left.len() + right.len() + 1);
+    merged.push_str(left);
+    merged.push('\n');
+    merged.push_str(right);
+    rehearsal::paragraph_is_sentence_eligible(&merged)
+}
+
+/// The slice of the section content that forms the paragraph currently open at the page break:
+/// everything since the last blank line. This is what the rehearsal must judge, because the
+/// join's newline merges into exactly this paragraph.
+fn open_paragraph_tail(content: &str) -> &str {
+    match content.rfind("\n\n") {
+        Some(index) => &content[index + 2..],
+        None => content,
+    }
+}
+
+fn continues_across_page_break(left: &str, right: &str) -> bool {
+    let left_last_line = left.rsplit('\n').next().unwrap_or(left).trim();
+    let right_first_line = right.split('\n').next().unwrap_or(right).trim();
+    if left_last_line.is_empty() || right_first_line.is_empty() {
+        return false;
+    }
+    if ends_with_sentence_terminal(left_last_line) {
+        return false;
+    }
+    let Some(first) = right_first_line.chars().next() else {
+        return false;
+    };
+    if first.is_lowercase() || first.is_ascii_digit() || matches!(first, ')' | ']' | '}') {
+        return !starts_like_numbered_heading(right_first_line);
+    }
+    if is_cjk_character(first) {
+        return cjk_line_is_prose(right_first_line);
+    }
+    false
+}
+
+/// A character that ends a sentence: the terminal punctuation of Latin and CJK prose plus the
+/// closers that cluster after it (`).`, `。』`, `!"`), so a sentence whose terminal mark carries
+/// a trailing quotation mark or bracket still counts as ended.
+fn ends_with_sentence_terminal(line: &str) -> bool {
+    for character in line.chars().rev() {
+        if character.is_whitespace()
+            || matches!(
+                character,
+                ')' | ']' | '}' | '"' | '\'' | '”' | '’' | '』' | '」' | '》' | '〉' | '）'
+            )
+        {
+            // A trailing closer belongs to the terminal cluster (`word.)`, `。』`), so it is
+            // skipped with the whitespace.
+            continue;
+        }
+        return matches!(
+            character,
+            '.' | '!' | '?' | ':' | ';' | '。' | '！' | '？' | '：' | '；'
+        );
+    }
+    false
+}
+
+/// `1.2.3 Title` — a digit start is a continuation (an equation's number, `3 variables`) unless
+/// the digits carry dotted numbering followed by a capitalised word, which is a numbered
+/// heading the inference missed or a section head the text repeats.
+fn starts_like_numbered_heading(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut cursor = 0usize;
+    let mut dotted = false;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+        cursor += 1;
+        if cursor < bytes.len() && bytes[cursor] == b'.' {
+            dotted = true;
+            cursor += 1;
+        }
+    }
+    if !dotted {
+        return false;
+    }
+    line[cursor..]
+        .trim_start()
+        .chars()
+        .next()
+        .is_some_and(char::is_uppercase)
+}
+
+fn is_cjk_character(character: char) -> bool {
+    matches!(
+        character,
+        '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ff65}'
+    )
+}
+
+/// CJK carries no case, so the continuation test is the line's own shape: body prose carries
+/// sentence punctuation inside the line or runs past a heading's length, while a heading is a
+/// short bare line (`第三章`, `结论`). The length cutoff is the conservative side of the
+/// trade-off the task fixes: a CJK heading shorter than this joins, a continuation shorter
+/// than this does not — and a short bare continuation is rare in justified CJK body text.
+const CJK_HEADING_MAX_CHARS: usize = 12;
+
+fn cjk_line_is_prose(line: &str) -> bool {
+    if starts_like_numbered_heading(line) {
+        return false;
+    }
+    line.chars().count() > CJK_HEADING_MAX_CHARS
+        || line
+            .chars()
+            .any(|character| matches!(character, '，' | '、' | '。' | '；' | '：' | ',' | '.'))
+}
+
 /// How the document's sections are decided. Resolved while the object tree is still loaded, so a
 /// structure that needs no further look at the tree can release it before the sections are built.
 enum PdfStructure {
@@ -1015,13 +1158,20 @@ fn content_and_bindings_from_fragments(
     let mut content = String::new();
     let mut bindings = Vec::new();
     let mut end_page = fragments.0.first().map(|(page, _)| *page).unwrap_or(1);
+    let mut previous: Option<(u32, &str)> = None;
     for (page, fragment) in &fragments.0 {
         let fragment = fragment.trim();
         if fragment.is_empty() {
             continue;
         }
         if !content.is_empty() {
-            content.push_str("\n\n");
+            let separator = match previous {
+                Some((previous_page, previous_fragment)) if *page == previous_page + 1 => {
+                    page_break_separator(previous_fragment, fragment, open_paragraph_tail(&content))
+                }
+                _ => "\n\n",
+            };
+            content.push_str(separator);
         }
         let start = content.chars().count();
         content.push_str(fragment);
@@ -1033,6 +1183,7 @@ fn content_and_bindings_from_fragments(
             target: OriginalSourceTarget::Page { page_number: *page },
         });
         end_page = *page;
+        previous = Some((*page, fragment));
     }
     (content, bindings, end_page)
 }
@@ -1240,6 +1391,7 @@ fn build_toc_sections_inner(
         let mut content = String::new();
         let mut first_page = None;
         let mut last_page = None;
+        let mut previous_piece: Option<(u32, &str)> = None;
         for page in pages {
             if suppressed[index] || page.number < start.page || page.number > end.page {
                 continue;
@@ -1263,9 +1415,44 @@ fn build_toc_sections_inner(
             first_page = first_page.or(Some(page.number));
             last_page = Some(page.number);
             if !content.is_empty() {
-                content.push_str("\n\n");
+                // A real page break is the one place a sentence can continue: the piece ends
+                // its page, the next piece starts the next page, and the two are consecutive.
+                // A mid-page cut (a heading boundary) keeps the blank line it always had.
+                // Chained joins are not banned outright: the rehearsal in
+                // `join_keeps_paragraphs_eligible` refuses any merge that would manufacture a
+                // coarse paragraph, which is exactly the failure mode a ban would guard -
+                // while a clean long sentence may legitimately span three pages.
+                let separator = match previous_piece {
+                    Some((previous_page, previous_text)) if page.number == previous_page + 1 => {
+                        page_break_separator(
+                            previous_text.trim_end(),
+                            piece.trim_start(),
+                            open_paragraph_tail(&content),
+                        )
+                    }
+                    _ => "\n\n",
+                };
+                if separator == "\n" {
+                    // The join only holds when the pieces' own edge whitespace does not
+                    // re-open the paragraph it was meant to continue: a page whose text
+                    // starts with a whitespace-only line (`" \n"` — an extraction artifact
+                    // of indented first lines) would put a blank line right after the join's
+                    // newline, and trailing whitespace before it would do the same, splitting
+                    // the paragraph exactly where the join meant to keep it together. The
+                    // piece is trimmed at the push below; the accumulated content here.
+                    // Trimming the edge whitespace of a joined piece is what the inferred
+                    // builder has always done with its fragments.
+                    let trimmed = content.trim_end().len();
+                    content.truncate(trimmed);
+                }
+                content.push_str(separator);
             }
             let range_start = content.chars().count();
+            let piece = if content.ends_with('\n') && !content.ends_with("\n\n") {
+                piece.trim_start()
+            } else {
+                piece
+            };
             content.push_str(piece);
             let range_end = content.chars().count();
             bindings.push(OriginalSourceBinding {
@@ -1276,6 +1463,7 @@ fn build_toc_sections_inner(
                     page_number: page.number,
                 },
             });
+            previous_piece = Some((page.number, piece));
         }
         let native_location = match (first_page, last_page) {
             (Some(first), Some(last)) => pdf_page_range_location(first, last),
@@ -3426,6 +3614,195 @@ mod tests {
         assert_eq!(flat[2].2, "");
     }
 
+    /// pgf PR-2: the join rule itself — a sentence continues when the left line has no terminal
+    /// and the right line opens with lower case, a closing bracket, a digit or CJK prose.
+    #[test]
+    fn the_page_break_rule_knows_a_continuation_from_a_new_paragraph() {
+        assert!(continues_across_page_break(
+            "the returns on",
+            "5 percent are significant"
+        ));
+        assert!(continues_across_page_break(
+            "the factor as well as size",
+            "incorporating the elements"
+        ));
+        assert!(continues_across_page_break(
+            "(as we show in",
+            ") the appendix) the proof"
+        ));
+        assert!(continues_across_page_break(
+            "本章讨论了中国股市的",
+            "收益率与风险因子的关系问题"
+        ));
+        assert!(!continues_across_page_break(
+            "the returns on 5.",
+            "The next section concludes"
+        ));
+        assert!(!continues_across_page_break(
+            "ends here.",
+            "lower case starts a paragraph"
+        ));
+        assert!(!continues_across_page_break("no terminal", "Introduction"));
+        assert!(!continues_across_page_break(
+            "no terminal",
+            "2.1 Related work"
+        ));
+        assert!(!continues_across_page_break("本章小结", "结论"));
+        assert!(ends_with_sentence_terminal("quoted words."));
+        assert!(ends_with_sentence_terminal("bracketed.)"));
+        assert!(!ends_with_sentence_terminal("(a parenthesis)"));
+    }
+
+    /// pgf PR-2: a sentence split by the page break reaches the TOC section as one line-broken
+    /// sentence instead of two paragraphs, so the segmentation keeps it one unit.
+    #[test]
+    fn a_sentence_crossing_a_toc_page_break_stays_one_unit() {
+        let pages = toc_test_pages(&[
+            "Chapter\nOur model includes the market factor as well as size",
+            "incorporating the China-specific elements. For comparison, we construct more.",
+        ]);
+        let entries = toc_test_entries(&[(1, "Chapter", 1)]);
+        let (sections, _) = build_toc_sections(&entries, &pages);
+        let content = flatten_toc_sections(&sections)[0].2.clone();
+        assert_eq!(
+            content,
+            "Chapter\nOur model includes the market factor as well as size\n\
+             incorporating the China-specific elements. For comparison, we construct more."
+        );
+        // One paragraph (no blank line), so the sentence is not cut at the page break.
+        assert!(
+            !content.contains("\n\n"),
+            "the join left a blank line: {content:?}"
+        );
+    }
+
+    /// pgf PR-2: a heading at the top of the right page is not lower case, a closer, a digit or
+    /// CJK prose, so it still starts a new paragraph at the blank line.
+    #[test]
+    fn a_heading_at_the_top_of_a_page_still_starts_a_new_paragraph() {
+        let pages = toc_test_pages(&[
+            "Chapter\na sentence that never ends",
+            "Results\nbody of the results section.",
+        ]);
+        let entries = toc_test_entries(&[(1, "Chapter", 1)]);
+        let (sections, _) = build_toc_sections(&entries, &pages);
+        let content = flatten_toc_sections(&sections)[0].2.clone();
+        assert!(
+            content.contains("\n\nResults"),
+            "the heading was joined: {content:?}"
+        );
+    }
+
+    /// pgf PR-2: a page ending at a sentence terminal keeps the blank line even when the next
+    /// page opens capitalised — the two paragraphs stay split.
+    #[test]
+    fn a_terminal_before_a_capitalised_page_stays_split() {
+        let pages = toc_test_pages(&[
+            "Chapter\nthe first paragraph ends on this page.",
+            "The next paragraph begins here.",
+        ]);
+        let entries = toc_test_entries(&[(1, "Chapter", 1)]);
+        let (sections, _) = build_toc_sections(&entries, &pages);
+        let content = flatten_toc_sections(&sections)[0].2.clone();
+        assert!(
+            content.contains("page.\n\nThe next"),
+            "the paragraphs joined: {content:?}"
+        );
+    }
+
+    /// pgf PR-2: a CJK sentence crossing the break joins when the right page opens with CJK
+    /// prose, but a bare CJK heading (`结论`) is not a continuation.
+    #[test]
+    fn a_cjk_continuation_joins_but_a_cjk_heading_does_not() {
+        let pages = toc_test_pages(&[
+            "第一章\n本文研究了中国资本市场的定价效率",
+            "以及风险因子在横截面收益中的作用。然后我们总结。",
+        ]);
+        let entries = toc_test_entries(&[(1, "第一章", 1)]);
+        let (sections, _) = build_toc_sections(&entries, &pages);
+        let content = flatten_toc_sections(&sections)[0].2.clone();
+        assert!(
+            content.contains("效率\n以及"),
+            "the CJK sentence split: {content:?}"
+        );
+
+        let pages = toc_test_pages(&["第一章\n前文尚未结束的句子", "结论\n全章总结如下。"]);
+        let (sections, _) = build_toc_sections(&entries, &pages);
+        let content = flatten_toc_sections(&sections)[0].2.clone();
+        assert!(
+            content.contains("\n\n结论"),
+            "the CJK heading joined: {content:?}"
+        );
+    }
+
+    /// pgf PR-2: a figure or table page does not become prose — a table row is upper case or
+    /// bare text at the top of the page, so the break keeps its blank line on both sides.
+    #[test]
+    fn a_table_page_is_not_joined_into_prose() {
+        let pages = toc_test_pages(&[
+            "Chapter\nTable 7 summarises the results",
+            "Method Alpha 0.42 0.31\nMethod Beta 0.51 0.22",
+            "As the last column shows, the gaps are small.",
+        ]);
+        let entries = toc_test_entries(&[(1, "Chapter", 1)]);
+        let (sections, _) = build_toc_sections(&entries, &pages);
+        let content = flatten_toc_sections(&sections)[0].2.clone();
+        assert!(
+            content.contains("results\n\nMethod Alpha"),
+            "prose was joined into the table: {content:?}"
+        );
+        // The table page's last row ends in bare digits — no sentence — but the right page
+        // opens capitalised, which no continuation starts with, so the prose stays split.
+        assert!(
+            content.contains("0.22\n\nAs the last column"),
+            "the table row was joined into prose: {content:?}"
+        );
+    }
+
+    /// pgf PR-2: the inferred-numbered-headings builder joins the same way — the fragments of
+    /// two adjacent pages continue one sentence with a single line break.
+    #[test]
+    fn the_inferred_heading_builder_joins_a_sentence_across_the_break() {
+        let mut pages = vec![
+            PageText {
+                number: 1,
+                text: "1 Chapter\nthe market factor as well as size".into(),
+                chunks: vec![
+                    "1 Chapter".into(),
+                    "the market factor as well as size".into(),
+                ],
+            },
+            PageText {
+                number: 2,
+                text: "incorporating the elements. Done.".into(),
+                chunks: vec!["incorporating the elements. Done.".into()],
+            },
+        ];
+        let fragments = source_fragments(&mut pages);
+        let headings = vec![PdfHeadingCandidate {
+            number_path: vec![1],
+            title: "1 Chapter".into(),
+            page: 1,
+            global_fragment: fragments[0].global_fragment,
+        }];
+        let (sections, _) = build_inferred_heading_sections(&headings, &fragments);
+        fn find<'a>(section: &'a Section, title: &str) -> Option<&'a Section> {
+            if section.title == title {
+                return Some(section);
+            }
+            section.children.iter().find_map(|child| find(child, title))
+        }
+        let section = sections
+            .iter()
+            .find_map(|section| find(section, "1 Chapter"))
+            .expect("the inferred section exists");
+        assert!(
+            section.content.contains("size\nincorporating"),
+            "the inferred builder split the sentence: {:?}",
+            section.content
+        );
+    }
+
     /// TOC-dup: the sections in document order cover exactly the page text the old builder
     /// covered — from the first entry's start page to the last page — with the repeats gone.
     #[test]
@@ -3443,7 +3820,9 @@ mod tests {
         ]);
         let (sections, _) = build_toc_sections(&entries, &pages);
         let flat = flatten_toc_sections(&sections);
-        assert_eq!(flat[0].2, "C One\np1 words\n\nlead\n");
+        // `lead` continues `p1 words` across the page break — no terminal on the left, lower
+        // case on the right — so the two join with one line break, not a blank line.
+        assert_eq!(flat[0].2, "C One\np1 words\nlead\n");
         assert_eq!(flat[1].2, "C Two\nt2\n");
         assert_eq!(flat[2].2, "C Three\nt3");
         assert_eq!(flat[3].2, "C Four\np3 end");

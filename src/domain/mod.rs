@@ -9,6 +9,7 @@ mod ocr;
 mod ocr_observations;
 mod original_source;
 mod segmentation;
+pub(crate) mod segmentation_rehearsal;
 mod text_locator;
 mod text_unit;
 

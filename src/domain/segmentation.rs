@@ -673,6 +673,17 @@ fn collect_section_segmentation(
         } else {
             let ranges = freed_sentence_ranges
                 .unwrap_or_else(|| sentence_ranges(text, candidate.range, pdf_sentence_rules));
+            // fxr1 R-B (PDF only): a bare numbering token is not a sentence of its own. PDF
+            // extraction puts a list marker, a proof step or a reference year on a line of its
+            // own, so the terminal after the number cut it into a unit. The number belongs to
+            // the text that follows it in the same paragraph, so its unit is attached to the
+            // next one. Only a unit that is *entirely* a number moves: `The answer is 42.` still
+            // ends where it did.
+            let ranges = if pdf_sentence_rules {
+                attach_bare_numbering_units(text, candidate.range, ranges)
+            } else {
+                ranges
+            };
             let sentence_chars = ranges.iter().map(|range| range.len()).sum::<usize>();
 
             for (sentence_offset, range) in ranges.iter().copied().enumerate() {
@@ -1119,6 +1130,84 @@ fn ascii_period_is_terminal(chars: &[char], index: usize, pdf: bool, parity: &Qu
     ascii_terminal_is_terminal(chars, index, parity)
 }
 
+/// fxr1 R-B (PDF only): attach every sentence range that is nothing but a numbering token to
+/// the range that follows it in the same paragraph.
+///
+/// PDF extraction gives a list marker (`1.`, `(a)`, `iv.`), a proof step (`2.`), a caption
+/// label (`Table 2.`) and a reference year (`2016.`, `(2016).`) a line of its own, and the
+/// period that closes the number then ends a sentence: the reader sees `1.` and then
+/// `Introduction ...` as two units. The number is the lead of the text it introduces, so the
+/// two ranges become one. A range that is the last of its paragraph has nothing to attach to
+/// and stays as it is.
+fn attach_bare_numbering_units(
+    text: &str,
+    paragraph_range: NormalizedTextRange,
+    ranges: Vec<NormalizedTextRange>,
+) -> Vec<NormalizedTextRange> {
+    if ranges.len() < 2 {
+        return ranges;
+    }
+    let chars = text.chars().collect::<Vec<_>>();
+    let mut attached: Vec<NormalizedTextRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(previous) = attached.last_mut() {
+            let start = previous.start() - paragraph_range.start();
+            let end = previous.end() - paragraph_range.start();
+            if is_bare_numbering_unit(&chars[start..end]) {
+                *previous = NormalizedTextRange::new(previous.start(), range.end())
+                    .expect("attached sentence ranges must stay ordered");
+                continue;
+            }
+        }
+        attached.push(range);
+    }
+    attached
+}
+
+/// True when a sentence range is only a numbering token: `1.`, `2.2.`, `iv.`, `(a)`, `a)`,
+/// `Table 2.`, `2016.`, `(2016).`. A range that carries any other word (`The answer is 42.`)
+/// is not a bare numbering unit.
+fn is_bare_numbering_unit(unit: &[char]) -> bool {
+    let text = unit.iter().collect::<String>();
+    let mut parts = text.split_whitespace();
+    let (Some(first), second, third) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    match (second, third) {
+        // A caption or theorem label leads the number (`Table 2.`, `Assumption 1.1.`).
+        (Some(number), None) => is_caption_label(first) && is_numbering_unit_token(number),
+        (None, None) => is_numbering_unit_token(first),
+        _ => false,
+    }
+}
+
+/// A numbering token that closed a sentence: `1.`, `2.2.`, `iv.`, `(a)`, `a)`, `(2016).`.
+/// The range ends at the period that closed it, so the token usually carries it.
+fn is_numbering_unit_token(token: &str) -> bool {
+    let body = token.strip_suffix('.').unwrap_or(token);
+    if let Some(inner) = body.strip_prefix('(') {
+        return inner.strip_suffix(')').is_some_and(is_numbering_unit_body);
+    }
+    if let Some(inner) = body.strip_suffix(')') {
+        return is_numbering_unit_body(inner);
+    }
+    is_numbering_unit_body(body)
+}
+
+/// The inside of a numbering token: dotted digits, a roman numeral or one letter.
+fn is_numbering_unit_body(body: &str) -> bool {
+    is_numbering_token(body)
+        || (!body.is_empty()
+            && body.len() <= 8
+            && (body
+                .chars()
+                .all(|ch| matches!(ch, 'i' | 'v' | 'x' | 'l' | 'c' | 'd' | 'm'))
+                || body
+                    .chars()
+                    .all(|ch| matches!(ch, 'I' | 'V' | 'X' | 'L' | 'C' | 'D' | 'M'))
+                || (body.len() == 1 && body.chars().all(|ch| ch.is_ascii_alphabetic()))))
+}
+
 /// `0 . 5`: whitespace directly on both sides of the period, a digit beyond each side.
 fn spaced_decimal_point(chars: &[char], index: usize) -> bool {
     if index == 0 || !chars[index - 1].is_whitespace() {
@@ -1208,8 +1297,8 @@ fn is_numbering_token(token: &str) -> bool {
 }
 
 fn is_caption_label(word: &str) -> bool {
-    let word = word.strip_suffix('.').unwrap_or(word);
-    PDF_CAPTION_LABELS.contains(&word)
+    let word = word.strip_suffix('.').unwrap_or(word).to_ascii_lowercase();
+    PDF_CAPTION_LABELS.contains(&word.as_str())
 }
 
 /// True when only whitespace separates `position` from the start of its line.
@@ -3383,6 +3472,92 @@ mod tests {
             document.media_type = MediaType("application/pdf".into());
             assert_eq!(pdf6g_sentences(&document), vec![expected], "{text}");
         }
+    }
+
+    /// fxr1 R-B (PDF only): a unit that is nothing but a numbering token is not a sentence.
+    /// A list marker, a reference year and a caption label are attached to the text that
+    /// follows them in the same paragraph; a real one-word sentence and a trailing number
+    /// stay where they are, and a non-PDF format keeps the old boundaries.
+    #[test]
+    fn pdf_bare_numbering_is_attached_to_the_unit_that_follows_it() {
+        for (text, expected) in [
+            (
+                "The section ends here. 1. Introduction. We study two factors.",
+                vec![
+                    "The section ends here.",
+                    "1. Introduction.",
+                    "We study two factors.",
+                ],
+            ),
+            (
+                "The list is long. 2.2. Model architecture. The next step follows.",
+                vec![
+                    "The list is long.",
+                    "2.2. Model architecture.",
+                    "The next step follows.",
+                ],
+            ),
+            (
+                "The entries follow. 2016. A study of invented tests. The next entry follows.",
+                vec![
+                    "The entries follow.",
+                    "2016. A study of invented tests.",
+                    "The next entry follows.",
+                ],
+            ),
+            (
+                "The entries follow. (2016). A study of invented tests. The next entry follows.",
+                vec![
+                    "The entries follow.",
+                    "(2016). A study of invented tests.",
+                    "The next entry follows.",
+                ],
+            ),
+            (
+                "The list is long. iv. The fourth step. Then the proof ends.",
+                vec![
+                    "The list is long.",
+                    "iv. The fourth step.",
+                    "Then the proof ends.",
+                ],
+            ),
+            (
+                "The values are listed below. Table 2. Results by year. The trend is clear.",
+                vec![
+                    "The values are listed below.",
+                    "Table 2. Results by year.",
+                    "The trend is clear.",
+                ],
+            ),
+            (
+                "The answer is 42. It holds.",
+                vec!["The answer is 42.", "It holds."],
+            ),
+            ("Yes. It does.", vec!["Yes.", "It does."]),
+            ("The list ends here. 3.", vec!["The list ends here.", "3."]),
+        ] {
+            let mut document = document(vec![section("s", None, text, Vec::new())]);
+            document.media_type = MediaType("application/pdf".into());
+            assert_eq!(pdf6g_sentences(&document), vec![expected], "{text}");
+        }
+
+        // The attachment is PDF-only: every other format keeps the old boundaries.
+        let mut document = document(vec![section(
+            "s",
+            None,
+            "The section ends here. 1. Introduction. We study two factors.",
+            Vec::new(),
+        )]);
+        document.media_type = MediaType("text/markdown".into());
+        assert_eq!(
+            pdf6g_sentences(&document),
+            vec![vec![
+                "The section ends here.",
+                "1.",
+                "Introduction.",
+                "We study two factors.",
+            ]]
+        );
     }
 
     /// sgr1 R-4 (PDF only): journal abbreviations chain inside a citation, and the

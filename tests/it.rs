@@ -169,6 +169,9 @@ mod pdf_abstract_front_matter;
 #[path = "pdf_heading_inference.rs"]
 mod pdf_heading_inference;
 
+#[path = "pdf_page_break_join.rs"]
+mod pdf_page_break_join;
+
 #[path = "pdf_tex_type1.rs"]
 mod pdf_tex_type1;
 

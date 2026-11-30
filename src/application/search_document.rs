@@ -55,8 +55,9 @@ pub struct SearchDocumentResult {
     pub document_id: DocumentId,
     pub tokenizer_version: String,
     /// The number of units the query matches in the document — a sentence, a paragraph no
-    /// sentence belongs to, or a section title — not the size of the returned page. An index
-    /// that cannot count matches reports the page size here.
+    /// sentence of which matched, or a section title — not the size of the returned page. A
+    /// paragraph whose sentences matched is counted by those sentences, never by its copy. An
+    /// index that cannot count matches reports the page size here.
     pub total: usize,
     pub hits: Vec<LocatedSearchHit>,
     /// Whether the hits come from the relaxed any-token pass: the strict all-token query matched

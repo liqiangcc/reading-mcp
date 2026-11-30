@@ -131,3 +131,87 @@ async fn a_non_phrase_does_not_match_and_a_relaxed_answer_says_so() {
 
     client.cancel().await.expect("client should close cleanly");
 }
+
+/// A book where one bare word stands in several units and one unit holds it behind a dash, and one
+/// where a word ends a sentence: the punctuated query must rank the punctuated unit first, while a
+/// bare query keeps finding every unit. All text is invented.
+fn punctuation_book() -> &'static str {
+    "# Dash\n\n\
+     The bare word 内核 appears here without a dash.\n\n\
+     The bare word 内核 appears again in this later sentence.\n\n\
+     The dash joins them \u{2014}\u{2014}内核 without a pause.\n\n\
+     One more bare 内核 sentence closes the note.\n\n\
+     ## Stop\n\n\
+     This unit talks about 索引 in the middle of the sentence.\n\n\
+     This unit ends with the word 索引\u{3002}\n\n\
+     A third unit mentions 索引 again and runs on without one.\n"
+}
+
+/// The first hit of `query`, its snippet, and the count the answer reports.
+async fn first_hit(client: &v2_mcp::Client, doc: &str, query: &str) -> (String, usize) {
+    let found = search(client, doc, query).await;
+    let hits = found["hits"].as_array().expect("hits");
+    assert!(!hits.is_empty(), "{query:?} must find its units: {found}");
+    (
+        hits[0][1].as_str().expect("snippet").to_owned(),
+        found["total"].as_u64().expect("total") as usize,
+    )
+}
+
+#[tokio::test]
+async fn a_punctuated_query_ranks_the_literal_phrase_first() {
+    let directory = tempfile::tempdir().expect("temporary directory should be created");
+    let path = directory.path().join("punctuation.md");
+    tokio::fs::write(&path, punctuation_book())
+        .await
+        .expect("fixture should be written");
+    let client = start_client(directory.path(), &directory.path().join("state")).await;
+    let doc = v2_open(&client, &path).await["doc"]
+        .as_str()
+        .expect("doc handle")
+        .to_owned();
+
+    // Every dash style of the same punctuated phrase ranks the unit holding it first, and the same
+    // count: the punctuation styles fold, so all three queries answer with one phrase.
+    let mut dash_totals = Vec::new();
+    for query in ["\u{2014}\u{2014}内核", "--内核", "- 内核"] {
+        let (snippet, total) = first_hit(&client, &doc, query).await;
+        assert!(
+            snippet.contains("——内核"),
+            "the first hit of {query:?} is the punctuated unit: {snippet:?}"
+        );
+        dash_totals.push(total);
+    }
+    assert_eq!(
+        dash_totals,
+        vec![4, 4, 4],
+        "every dash style reaches the same four units"
+    );
+
+    // The bare word still finds the same four units, but the dash bonus belongs to the punctuated
+    // unit alone, so the bare query does not rank it first.
+    let (bare_snippet, bare_total) = first_hit(&client, &doc, "内核").await;
+    assert_eq!(bare_total, 4, "the bare query reaches the same units");
+    assert!(
+        !bare_snippet.contains("——内核"),
+        "without the dash the phrase bonus is the bare word's, so the first hit is the first unit: {bare_snippet:?}"
+    );
+
+    // A full stop at the end of the phrase behaves the same way, in either stop style.
+    for query in ["索引\u{3002}", "索引."] {
+        let (snippet, total) = first_hit(&client, &doc, query).await;
+        assert!(
+            snippet.contains("索引。"),
+            "the first hit of {query:?} is the unit ending with the stop: {snippet:?}"
+        );
+        assert_eq!(total, 3, "the punctuated query reaches the three units");
+    }
+    let (open_snippet, open_total) = first_hit(&client, &doc, "索引").await;
+    assert_eq!(open_total, 3, "the bare query reaches the same units");
+    assert!(
+        !open_snippet.contains("索引。"),
+        "without the stop the first hit is the first unit: {open_snippet:?}"
+    );
+
+    client.cancel().await.expect("client should close cleanly");
+}

@@ -30,10 +30,6 @@ pub(crate) struct LexicalCandidate {
     pub(crate) location: Location,
     pub(crate) text_locator: TextLocator,
     pub(crate) searchable_text: String,
-    /// Whether sentences belong to this candidate's unit: only a paragraph can carry it, and a
-    /// paragraph sentences belong to is streamed sentence by sentence, so it is not a retrievable
-    /// match of its own.
-    pub(crate) has_sentences: bool,
 }
 
 pub(crate) fn build_lexical_candidates(
@@ -124,16 +120,9 @@ fn collect_section_candidates(
         section.title.clone(),
         section.location.clone(),
         TextLocator::for_section_with_hash(document, section, normalized_document_hash),
-        false,
         sink,
     )?;
 
-    let sentence_paragraphs: HashSet<usize> = sentences
-        .get(&section.id)
-        .into_iter()
-        .flatten()
-        .map(|sentence| sentence.paragraph_index)
-        .collect();
     for paragraph in paragraphs.get(&section.id).into_iter().flatten().copied() {
         push_candidate(
             document,
@@ -142,7 +131,6 @@ fn collect_section_candidates(
             paragraph.text.clone(),
             text_unit_location(section, paragraph.paragraph_index, None),
             TextLocator::for_paragraph(document, section, paragraph),
-            sentence_paragraphs.contains(&paragraph.paragraph_index),
             sink,
         )?;
     }
@@ -159,7 +147,6 @@ fn collect_section_candidates(
                 Some(sentence.sentence_index),
             ),
             TextLocator::for_sentence(document, section, sentence),
-            false,
             sink,
         )?;
     }
@@ -206,7 +193,6 @@ fn push_candidate(
     searchable_text: String,
     location: Location,
     text_locator: TextLocator,
-    has_sentences: bool,
     sink: &mut dyn FnMut(LexicalCandidate) -> Result<(), ApplicationError>,
 ) -> Result<(), ApplicationError> {
     if tokenize(&searchable_text).is_empty() {
@@ -220,7 +206,6 @@ fn push_candidate(
         location,
         text_locator,
         searchable_text,
-        has_sentences,
     })?;
     Ok(())
 }
@@ -262,6 +247,83 @@ pub(crate) fn compact_lower(lowered: &str) -> Cow<'_, str> {
 fn is_compacted_away(ch: char) -> bool {
     use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
     ch.is_whitespace() || ch.general_category_group() == GeneralCategoryGroup::Punctuation
+}
+
+/// The marker each punctuation family folds to in [`punctuated_lower`]. They are control
+/// characters, so no text ever holds one and a marker can never be confused with a real character.
+const DASH_MARKER: char = '\u{1}';
+const QUOTE_MARKER: char = '\u{2}';
+const STOP_MARKER: char = '\u{3}';
+const COMMA_MARKER: char = '\u{4}';
+const COLON_MARKER: char = '\u{5}';
+const BRACKET_MARKER: char = '\u{6}';
+const OTHER_MARKER: char = '\u{7}';
+
+/// The family a punctuation character folds to, or `None` for anything that is not punctuation.
+///
+/// The families are what a reader distinguishes and no more: every dash style is one family, every
+/// quote style is one family, and a full stop is not a comma. Folding the *styles* inside a family
+/// is what makes `——`, `--` and `-` one phrase; keeping the families apart is what makes a
+/// full-stop-terminated query reward the unit that ends in a full stop rather than every unit that
+/// holds the bare word before any punctuation at all.
+fn punctuation_family(ch: char) -> Option<char> {
+    let family = match ch {
+        '-' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+        | '\u{2212}' | '\u{FE63}' | '\u{FF0D}' => DASH_MARKER,
+        '\'' | '"' | '`' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{201C}'
+        | '\u{201D}' | '\u{201E}' | '\u{00AB}' | '\u{00BB}' | '\u{2039}' | '\u{203A}'
+        | '\u{300C}' | '\u{300D}' | '\u{300E}' | '\u{300F}' => QUOTE_MARKER,
+        '.' | '!' | '?' | '\u{3002}' | '\u{FF01}' | '\u{FF1F}' | '\u{FF0E}' | '\u{FF61}'
+        | '\u{2026}' | '\u{22EF}' => STOP_MARKER,
+        ',' | '\u{3001}' | '\u{FF0C}' | '\u{FF64}' => COMMA_MARKER,
+        ':' | ';' | '\u{FF1A}' | '\u{FF1B}' => COLON_MARKER,
+        '(' | ')' | '[' | ']' | '{' | '}' | '\u{FF08}' | '\u{FF09}' | '\u{3010}' | '\u{3011}'
+        | '\u{3008}' | '\u{3009}' | '\u{300A}' | '\u{300B}' | '\u{3014}' | '\u{3015}'
+        | '\u{FF3B}' | '\u{FF3D}' | '\u{FF5B}' | '\u{FF5D}' => BRACKET_MARKER,
+        _ if ch.is_ascii_punctuation() => OTHER_MARKER,
+        _ => return None,
+    };
+    Some(family)
+}
+
+/// The phrase form of a query that carries punctuation: whitespace removed as [`compact_lower`]
+/// does, but every run of punctuation folded to the marker of its family instead of dropped. Two
+/// consequences are the point of it: a punctuation *style* still folds (`——`, `--` and `-` are one
+/// marker, so a query keeps matching the text in any style), and the punctuation *kind* is kept, so
+/// a dash-prefixed or full-stop-terminated phrase matches the unit that holds that punctuation
+/// there — not every unit holding the bare words before any punctuation at all.
+///
+/// `lowered` must already be [`fold_lower`]ed, like [`compact_lower`]'s input.
+pub(crate) fn punctuated_lower(lowered: &str) -> Cow<'_, str> {
+    if !lowered.chars().any(is_compacted_away) {
+        return Cow::Borrowed(lowered);
+    }
+    let mut form = String::with_capacity(lowered.len());
+    for ch in lowered.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        let marker = match punctuation_family(ch) {
+            Some(marker) => marker,
+            None => {
+                form.push(ch);
+                continue;
+            }
+        };
+        // A run of the same family is one marker: `——` is the dash the query asked for, not two.
+        if !form.ends_with(marker) {
+            form.push(marker);
+        }
+    }
+    Cow::Owned(form)
+}
+
+/// Whether the phrase carries punctuation of its own: a query that does is ranked on
+/// [`punctuated_lower`], so its phrase bonus stays the property of the punctuated phrase.
+fn carries_punctuation(lowered: &str) -> bool {
+    lowered
+        .chars()
+        .any(|ch| !ch.is_whitespace() && is_compacted_away(ch))
 }
 
 pub(crate) fn tokenize(value: &str) -> Vec<String> {
@@ -479,6 +541,14 @@ pub(crate) struct LexicalQuery {
     /// the phrase test must compact away. When it does not, the raw containment test already
     /// answers the compact one, and no text is compacted for the phrase test at all.
     needs_compact: bool,
+    /// `punctuated_lower(raw_lowered)` when the query carries punctuation, else `compact`: the form
+    /// a text must hold for the phrase bonus. The stripped form says the letters are there; this
+    /// one also says the punctuation is there, in any style of its own family, so a dash-prefixed or
+    /// full-stop-terminated query rewards the unit holding that punctuated phrase, not every unit
+    /// holding the bare words.
+    phrase: String,
+    /// Whether the query carries punctuation of its own, i.e. whether `phrase` keeps it.
+    punctuated: bool,
     /// The other spelling of `raw_lowered` when the whole query is an entry of the phrase table
     /// (`資訊`/`信息`): a text that holds it holds the query, in every token.
     variants: Vec<&'static str>,
@@ -507,6 +577,12 @@ impl LexicalQuery {
         let raw_lowered = fold_lower(query).into_owned();
         let compact = compact_lower(&raw_lowered).into_owned();
         let needs_compact = compact != raw_lowered;
+        let punctuated = carries_punctuation(&raw_lowered);
+        let phrase = if punctuated {
+            punctuated_lower(&raw_lowered).into_owned()
+        } else {
+            compact.clone()
+        };
         let variants = han_fold::phrase_variant(&raw_lowered)
             .into_iter()
             .collect::<Vec<_>>();
@@ -537,6 +613,8 @@ impl LexicalQuery {
             raw_lowered,
             compact,
             needs_compact,
+            phrase,
+            punctuated,
             variants,
             tokens,
             cjk,
@@ -571,6 +649,10 @@ impl LexicalQuery {
     /// text. The raw containment test is a strict subset of the compact one — compaction only ever
     /// strips characters — so it is tried first, and compaction only runs for a query that strips
     /// anything at all. A whole-query phrase-table variant counts as the phrase too.
+    ///
+    /// A query that carries punctuation must then also hold it: the compacted text says the
+    /// letters are there, [`punctuated_lower`] says the punctuation is there too. Only the second
+    /// pass can fail on the stripped form's answer, so the cheap rejection stays first.
     pub(crate) fn phrase_in(&self, lowered: &str) -> bool {
         if lowered.contains(self.raw_lowered.as_str()) || self.contains_variant(lowered) {
             return true;
@@ -578,7 +660,10 @@ impl LexicalQuery {
         if !self.needs_compact {
             return false;
         }
-        compact_lower(lowered).contains(self.compact.as_str())
+        if !compact_lower(lowered).contains(self.compact.as_str()) {
+            return false;
+        }
+        !self.punctuated || punctuated_lower(lowered).contains(self.phrase.as_str())
     }
 
     /// Whether `container` holds the other spelling of a whole-query phrase variant.
@@ -734,6 +819,10 @@ pub(crate) fn score_lowered_with_phrase(
                     let compacted_query = compact_lower(raw_lowered_query);
                     compacted_query != raw_lowered_query
                         && compact_lower(lowered_text).contains(compacted_query.as_ref())
+                        // A punctuated query keeps its punctuation, in whichever style.
+                        && (!carries_punctuation(raw_lowered_query)
+                            || punctuated_lower(lowered_text)
+                                .contains(punctuated_lower(raw_lowered_query).as_ref()))
                 }
         }
     };
@@ -981,8 +1070,8 @@ mod tests {
 
     use super::{
         LexicalQuery, MAX_SNIPPET_CHARS, ParagraphPrefilters, compact_lower, fold_lower,
-        fold_lower_offsets, is_caseless, lowercase_fast, match_snippet, score_lowered,
-        score_lowered_with_phrase, score_with_query, tokenize,
+        fold_lower_offsets, is_caseless, lowercase_fast, match_snippet, punctuated_lower,
+        score_lowered, score_lowered_with_phrase, score_with_query, tokenize,
     };
     use crate::application::ports::SearchHitKind;
     use crate::domain::{NormalizedTextIndex, NormalizedTextRange};
@@ -1492,7 +1581,8 @@ mod tests {
     }
 
     /// The phrase test compares compacted forms: whitespace, punctuation, quote and dash style
-    /// stripped, so the variant forms of one phrase all match it exactly.
+    /// stripped, so the variant forms of one phrase all match it exactly — and a query that carries
+    /// punctuation must find it in the text, in any style, or it is not the phrase.
     #[test]
     fn the_phrase_test_matches_across_spaces_width_and_quote_style() {
         // The book's sentence uses a curly quote, a single space and an em dash.
@@ -1565,6 +1655,29 @@ mod tests {
         // NBSP and ideographic space are whitespace and go too.
         assert_eq!(compact_lower("mysql\u{00A0}select").as_ref(), "mysqlselect");
         assert_eq!(compact_lower("索引\u{3000}内核").as_ref(), "索引内核");
+        // The phrase form keeps the punctuation as one marker per family, so a style folds and a
+        // kind does not: `——`, `--` and `- ` are the same form, a stop and a comma are not.
+        assert_eq!(
+            punctuated_lower(fold_lower("\u{2014}\u{2014}内核").as_ref()).as_ref(),
+            "\u{1}内核"
+        );
+        assert_eq!(
+            punctuated_lower(fold_lower("- 内核").as_ref()).as_ref(),
+            "\u{1}内核"
+        );
+        assert_eq!(
+            punctuated_lower(fold_lower("索引。").as_ref()).as_ref(),
+            "索引\u{3}"
+        );
+        assert_eq!(
+            punctuated_lower(fold_lower("索引，").as_ref()).as_ref(),
+            "索引\u{4}"
+        );
+        assert_eq!(
+            punctuated_lower(fold_lower("“粉板”").as_ref()).as_ref(),
+            "\u{2}粉板\u{2}"
+        );
+        assert_eq!(punctuated_lower("内核").as_ref(), "内核");
         // No stripped character means the compacted form is the input.
         for query in ["索引", "mysql", "b+树"] {
             let query = LexicalQuery::new(query).expect("query tokens");
@@ -1575,6 +1688,83 @@ mod tests {
                 lowered.contains(query.raw_lowered.as_str())
             );
         }
+    }
+
+    /// The phrase form folds a punctuation *style* and keeps a punctuation *presence*: the same
+    /// sentence, with and without the dash, is the phrase only for the query that has the dash.
+    #[test]
+    fn a_punctuated_query_keeps_its_phrase_bonus() {
+        // Three units of invented text: the punctuated phrase, the bare words, and a dash of
+        // another style in front of the same words.
+        let punctuated = fold_lower("The dash joins them\u{2014}\u{2014}内核 without a pause.");
+        let bare = fold_lower("The bare word 内核 stands alone in this sentence.");
+        let other_style = fold_lower("A spaced dash - 内核 opens this other sentence.");
+
+        // The punctuated query is the phrase only where the punctuation is, in any style.
+        for query in ["\u{2014}\u{2014}内核", "--内核", "- 内核"] {
+            let query = LexicalQuery::new(query).expect("query tokens");
+            assert!(
+                query.phrase_in(&punctuated),
+                "{} in the em dash unit",
+                query.raw_lowered
+            );
+            assert!(
+                query.phrase_in(&other_style),
+                "{} in the spaced dash unit",
+                query.raw_lowered
+            );
+            assert!(
+                !query.phrase_in(&bare),
+                "{} must not phrase-match the bare word: {bare:?}",
+                query.raw_lowered
+            );
+            // Recall is untouched: the bare unit still matches the query's tokens.
+            assert!(query.strict_match(&bare, &bare));
+        }
+        // A full stop at the end of the phrase behaves the same way.
+        let stopped = fold_lower("这里讲索引。下一句换行。");
+        let open = fold_lower("这里的索引很长，没有句号。");
+        for query in ["索引。", "索引."] {
+            let query = LexicalQuery::new(query).expect("query tokens");
+            assert!(
+                query.phrase_in(&stopped),
+                "{} in the stopped unit",
+                query.raw_lowered
+            );
+            assert!(
+                !query.phrase_in(&open),
+                "{} in the open unit",
+                query.raw_lowered
+            );
+        }
+        // Punctuation families stay apart: a full stop is not a comma, so the stop query rewards
+        // the unit that ends with a stop and not the one that continues past a comma.
+        let comma = fold_lower("这里的索引，很长，还没有完。");
+        let stop = LexicalQuery::new("索引。").expect("query tokens");
+        assert!(!stop.phrase_in(&comma), "a stop is not a comma: {comma:?}");
+        assert!(stop.strict_match(&comma, &comma), "recall is untouched");
+        let leading_comma = LexicalQuery::new("，当时").expect("query tokens");
+        assert!(leading_comma.phrase_in(&fold_lower("那一页，当时还没有写完。")));
+        assert!(!leading_comma.phrase_in(&fold_lower("那一页。当时还没有写完。")));
+        // Quote styles fold inside their family: straight and curly quotes are one phrase.
+        let quoted = LexicalQuery::new("\"粉板\"").expect("query tokens");
+        for style in ["“粉板”", "\"粉板\"", "「粉板」"] {
+            assert!(
+                quoted.phrase_in(&fold_lower(style)),
+                "{style:?} is the same quoted phrase"
+            );
+        }
+        assert!(!quoted.phrase_in(&fold_lower("一块粉板放在那里。")));
+
+        // A query with no punctuation of its own still phrase-matches wherever the word is.
+        let query = LexicalQuery::new("内核").expect("query tokens");
+        for unit in [&punctuated, &bare, &other_style] {
+            assert!(query.phrase_in(unit), "the bare query phrases in {unit:?}");
+        }
+        // A phrase with whitespace but no punctuation keeps the stripped comparison.
+        let spaced = LexicalQuery::new("MySQL 索引").expect("query tokens");
+        assert!(spaced.phrase_in(&fold_lower("MySQL 索引在内存里。")));
+        assert!(spaced.phrase_in(&fold_lower("MySQL\u{00A0}索引在内存里。")));
     }
 
     /// Width folding breaks the byte alignment of the fold, so slices of a fullwidth-holding

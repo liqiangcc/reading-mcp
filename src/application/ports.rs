@@ -238,8 +238,9 @@ pub struct LexicalSearchHit {
 /// `hits` holds at most the requested `limit` hits, ordered for a reader: the best hit per section
 /// first, then the second hits, so a page covers up to `limit` sections instead of one section's
 /// whole match list. `total` counts every unit the query matches — a sentence, a paragraph no
-/// sentence belongs to, or a section title — whether or not it made the page, so a caller can tell
-/// a word occurring twice from one occurring a thousand times.
+/// sentence of which matched, or a section title — whether or not it made the page, so a caller can
+/// tell a word occurring twice from one occurring a thousand times. It counts exactly the hits a
+/// caller could page through: a paragraph copy its matching sentence already answers is not one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LexicalScanResult {
     pub hits: Vec<LexicalSearchHit>,

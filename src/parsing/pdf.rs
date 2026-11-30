@@ -1432,9 +1432,27 @@ fn build_toc_sections_inner(
                     }
                     _ => "\n\n",
                 };
+                if separator == "\n" {
+                    // The join only holds when the pieces' own edge whitespace does not
+                    // re-open the paragraph it was meant to continue: a page whose text
+                    // starts with a whitespace-only line (`" \n"` — an extraction artifact
+                    // of indented first lines) would put a blank line right after the join's
+                    // newline, and trailing whitespace before it would do the same, splitting
+                    // the paragraph exactly where the join meant to keep it together. The
+                    // piece is trimmed at the push below; the accumulated content here.
+                    // Trimming the edge whitespace of a joined piece is what the inferred
+                    // builder has always done with its fragments.
+                    let trimmed = content.trim_end().len();
+                    content.truncate(trimmed);
+                }
                 content.push_str(separator);
             }
             let range_start = content.chars().count();
+            let piece = if content.ends_with('\n') && !content.ends_with("\n\n") {
+                piece.trim_start()
+            } else {
+                piece
+            };
             content.push_str(piece);
             let range_end = content.chars().count();
             bindings.push(OriginalSourceBinding {

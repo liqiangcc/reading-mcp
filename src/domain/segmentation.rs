@@ -673,6 +673,17 @@ fn collect_section_segmentation(
         } else {
             let ranges = freed_sentence_ranges
                 .unwrap_or_else(|| sentence_ranges(text, candidate.range, pdf_sentence_rules));
+            // fxr1 R-B (PDF only): a bare numbering token is not a sentence of its own. PDF
+            // extraction puts a list marker, a proof step or a reference year on a line of its
+            // own, so the terminal after the number cut it into a unit. The number belongs to
+            // the text that follows it in the same paragraph, so its unit is attached to the
+            // next one. Only a unit that is *entirely* a number moves: `The answer is 42.` still
+            // ends where it did.
+            let ranges = if pdf_sentence_rules {
+                attach_bare_numbering_units(text, candidate.range, ranges)
+            } else {
+                ranges
+            };
             let sentence_chars = ranges.iter().map(|range| range.len()).sum::<usize>();
 
             for (sentence_offset, range) in ranges.iter().copied().enumerate() {
@@ -906,7 +917,8 @@ pub(crate) fn sentence_ranges(
     let mut cursor = start;
 
     while cursor < chars.len() {
-        if let Some(end) = sentence_boundary_end(&chars, cursor, pdf_sentence_rules, &parity) {
+        if let Some(end) = sentence_boundary_end(&chars, start, cursor, pdf_sentence_rules, &parity)
+        {
             if start < end {
                 ranges.push(
                     NormalizedTextRange::new(
@@ -939,6 +951,7 @@ pub(crate) fn sentence_ranges(
 
 fn sentence_boundary_end(
     chars: &[char],
+    start: usize,
     index: usize,
     pdf: bool,
     parity: &QuoteParity,
@@ -956,6 +969,11 @@ fn sentence_boundary_end(
         }
         _ => return None,
     };
+
+    // fq7: a boundary that falls inside an open quotation moves to after the quote that closes
+    // it, so the closing quote always stays with the sentence it closes. A quotation that never
+    // closes in the paragraph, or a very long one, keeps its inner splits.
+    let end = extend_past_open_quote(chars, start, end, parity);
 
     // ux1 PR 6 (a): a terminal mark that the sentence continues past with a comma is not a
     // sentence end. A quoted title keeps its own `？`/`！`/`.`, and the comma after the closing
@@ -1121,6 +1139,84 @@ fn ascii_period_is_terminal(chars: &[char], index: usize, pdf: bool, parity: &Qu
     ascii_terminal_is_terminal(chars, index, parity)
 }
 
+/// fxr1 R-B (PDF only): attach every sentence range that is nothing but a numbering token to
+/// the range that follows it in the same paragraph.
+///
+/// PDF extraction gives a list marker (`1.`, `(a)`, `iv.`), a proof step (`2.`), a caption
+/// label (`Table 2.`) and a reference year (`2016.`, `(2016).`) a line of its own, and the
+/// period that closes the number then ends a sentence: the reader sees `1.` and then
+/// `Introduction ...` as two units. The number is the lead of the text it introduces, so the
+/// two ranges become one. A range that is the last of its paragraph has nothing to attach to
+/// and stays as it is.
+fn attach_bare_numbering_units(
+    text: &str,
+    paragraph_range: NormalizedTextRange,
+    ranges: Vec<NormalizedTextRange>,
+) -> Vec<NormalizedTextRange> {
+    if ranges.len() < 2 {
+        return ranges;
+    }
+    let chars = text.chars().collect::<Vec<_>>();
+    let mut attached: Vec<NormalizedTextRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(previous) = attached.last_mut() {
+            let start = previous.start() - paragraph_range.start();
+            let end = previous.end() - paragraph_range.start();
+            if is_bare_numbering_unit(&chars[start..end]) {
+                *previous = NormalizedTextRange::new(previous.start(), range.end())
+                    .expect("attached sentence ranges must stay ordered");
+                continue;
+            }
+        }
+        attached.push(range);
+    }
+    attached
+}
+
+/// True when a sentence range is only a numbering token: `1.`, `2.2.`, `iv.`, `(a)`, `a)`,
+/// `Table 2.`, `2016.`, `(2016).`. A range that carries any other word (`The answer is 42.`)
+/// is not a bare numbering unit.
+fn is_bare_numbering_unit(unit: &[char]) -> bool {
+    let text = unit.iter().collect::<String>();
+    let mut parts = text.split_whitespace();
+    let (Some(first), second, third) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    match (second, third) {
+        // A caption or theorem label leads the number (`Table 2.`, `Assumption 1.1.`).
+        (Some(number), None) => is_caption_label(first) && is_numbering_unit_token(number),
+        (None, None) => is_numbering_unit_token(first),
+        _ => false,
+    }
+}
+
+/// A numbering token that closed a sentence: `1.`, `2.2.`, `iv.`, `(a)`, `a)`, `(2016).`.
+/// The range ends at the period that closed it, so the token usually carries it.
+fn is_numbering_unit_token(token: &str) -> bool {
+    let body = token.strip_suffix('.').unwrap_or(token);
+    if let Some(inner) = body.strip_prefix('(') {
+        return inner.strip_suffix(')').is_some_and(is_numbering_unit_body);
+    }
+    if let Some(inner) = body.strip_suffix(')') {
+        return is_numbering_unit_body(inner);
+    }
+    is_numbering_unit_body(body)
+}
+
+/// The inside of a numbering token: dotted digits, a roman numeral or one letter.
+fn is_numbering_unit_body(body: &str) -> bool {
+    is_numbering_token(body)
+        || (!body.is_empty()
+            && body.len() <= 8
+            && (body
+                .chars()
+                .all(|ch| matches!(ch, 'i' | 'v' | 'x' | 'l' | 'c' | 'd' | 'm'))
+                || body
+                    .chars()
+                    .all(|ch| matches!(ch, 'I' | 'V' | 'X' | 'L' | 'C' | 'D' | 'M'))
+                || (body.len() == 1 && body.chars().all(|ch| ch.is_ascii_alphabetic()))))
+}
+
 /// `0 . 5`: whitespace directly on both sides of the period, a digit beyond each side.
 fn spaced_decimal_point(chars: &[char], index: usize) -> bool {
     if index == 0 || !chars[index - 1].is_whitespace() {
@@ -1210,8 +1306,8 @@ fn is_numbering_token(token: &str) -> bool {
 }
 
 fn is_caption_label(word: &str) -> bool {
-    let word = word.strip_suffix('.').unwrap_or(word);
-    PDF_CAPTION_LABELS.contains(&word)
+    let word = word.strip_suffix('.').unwrap_or(word).to_ascii_lowercase();
+    PDF_CAPTION_LABELS.contains(&word.as_str())
 }
 
 /// True when only whitespace separates `position` from the start of its line.
@@ -1359,14 +1455,26 @@ fn word_before_position(chars: &[char], position: usize) -> Option<(String, usiz
 struct QuoteParity {
     dquote: Vec<bool>,
     squote: Vec<bool>,
+    /// fq7: where the innermost double quotation that is open before each character started,
+    /// if one is open. A boundary that falls inside a quotation moves behind that quotation's
+    /// own closer, and the long-quote guard measures it from its own opening, so every boundary
+    /// inside one speech makes the same decision. The innermost one is the quotation a reader
+    /// is inside; the outermost would run back over earlier speeches whenever the paragraph
+    /// mixes `“` with the straight `"` closer the owner books also use.
+    dopen: Vec<u32>,
 }
+
+/// The `dopen` value for "no quotation is open".
+const NO_QUOTE_OPEN: u32 = u32::MAX;
 
 impl QuoteParity {
     fn of(chars: &[char]) -> Self {
         let len = chars.len() + 1;
         let mut dquote = vec![false; len];
         let mut squote = vec![false; len];
+        let mut dopen = vec![NO_QUOTE_OPEN; len];
         let mut double_open = false;
+        let mut open_stack: Vec<u32> = Vec::new();
         let mut single_open = false;
         for (index, ch) in chars.iter().copied().enumerate() {
             match ch {
@@ -1374,8 +1482,14 @@ impl QuoteParity {
                 // owner books open speeches with `“` but close them with the straight `"`
                 // as often as with `”`, and a scan that ignores the curly marks never knows
                 // a speech is open when the straight closer arrives.
-                '“' | '「' | '『' => double_open = true,
-                '”' | '」' | '』' => double_open = false,
+                '“' | '「' | '『' => {
+                    double_open = true;
+                    open_stack.push(index as u32);
+                }
+                '”' | '」' | '』' => {
+                    double_open = false;
+                    open_stack.pop();
+                }
                 '‘' => single_open = true,
                 '’' => single_open = false,
                 // `` ` `` opens the single quotation the owner books carry (`說：`…'”) -
@@ -1395,10 +1509,12 @@ impl QuoteParity {
                     // against CJK (`鐫著"點犀"`) toggles the same way; inside a Latin word the
                     // shape is a measurement and never a quote delimiter, but it is too rare
                     // there to pay for.
-                    if quote_closes_by_shape(chars, index) {
+                    if quote_closes_by_shape(chars, index) || double_open {
                         double_open = false;
+                        open_stack.pop();
                     } else {
-                        double_open = !double_open;
+                        double_open = true;
+                        open_stack.push(index as u32);
                     }
                 }
                 '\'' => {
@@ -1427,12 +1543,26 @@ impl QuoteParity {
             }
             dquote[index + 1] = double_open;
             squote[index + 1] = single_open;
+            dopen[index + 1] = open_stack.last().copied().unwrap_or(NO_QUOTE_OPEN);
         }
-        Self { dquote, squote }
+        Self {
+            dquote,
+            squote,
+            dopen,
+        }
     }
 
     fn dquote_open_before(&self, index: usize) -> bool {
         self.dquote.get(index).copied().unwrap_or(false)
+    }
+
+    /// fq7: where the innermost open quotation started before `index`, if one is open.
+    fn dquote_open_start_before(&self, index: usize) -> Option<usize> {
+        self.dopen
+            .get(index)
+            .copied()
+            .filter(|start| *start != NO_QUOTE_OPEN)
+            .map(|start| start as usize)
     }
 
     fn squote_open_before(&self, index: usize) -> bool {
@@ -1475,7 +1605,12 @@ fn closer_continues_cluster(chars: &[char], index: usize, parity: &QuoteParity) 
 }
 
 fn extend_terminal_cluster(chars: &[char], index: usize, parity: &QuoteParity) -> usize {
-    let mut end = index + 1;
+    extend_closer_cluster(chars, index + 1, parity)
+}
+
+/// The cluster that follows a sentence end, from `end` on: terminal marks, closing brackets and
+/// closing quotes, and a closer that a hard-wrapped line put behind whitespace.
+fn extend_closer_cluster(chars: &[char], mut end: usize, parity: &QuoteParity) -> usize {
     loop {
         let mut extended = false;
         // ux1 PR 6 (b): the run of terminal marks after the closers belongs to the sentence that
@@ -1505,6 +1640,79 @@ fn extend_terminal_cluster(chars: &[char], index: usize, parity: &QuoteParity) -
         }
     }
     end
+}
+
+/// fq7: how many sentences a quotation may hold and still be merged with the clause that opens
+/// it. A quotation of up to three sentences (`“甲。乙。丙。”`) becomes one unit with the clause
+/// around it, which is what a reader of dialogue expects; a longer one keeps a unit per
+/// sentence, because a long speech is read sentence by sentence and its inner splits are the
+/// useful ones.
+const QUOTE_MERGE_MAX_SENTENCES: usize = 3;
+
+/// fq7: the longest unit a merge may produce, in characters. This is the second half of the
+/// long-quote guard: three sentences of a language whose sentences are short stay well inside
+/// it (the CJK dialogue this fixes is ~50-120 characters), while a Latin speech of two very long
+/// sentences does not, so merging never turns a readable pair of units into one over-long unit.
+const QUOTE_MERGE_MAX_CHARS: usize = 300;
+
+/// fq7: a sentence boundary that falls inside an open quotation moves to after the quote that
+/// closes it (`他说：“你好。我是谁？”然后走了。` is one unit for the quotation, then the
+/// narration), instead of leaving the `“` in one unit and its `”` in the next. The move only
+/// happens when the quotation closes later in the same paragraph and the merged unit stays short
+/// (see the two guards above); otherwise the inner splits stay.
+fn extend_past_open_quote(chars: &[char], start: usize, end: usize, parity: &QuoteParity) -> usize {
+    let Some(open) = parity.dquote_open_start_before(end) else {
+        return end;
+    };
+    let Some(closer) = quote_closer_after(chars, end, parity) else {
+        return end;
+    };
+    if inner_terminals(chars, open, closer) > QUOTE_MERGE_MAX_SENTENCES {
+        return end;
+    }
+    let merged = extend_closer_cluster(chars, closer + 1, parity);
+    if merged.saturating_sub(start) > QUOTE_MERGE_MAX_CHARS {
+        return end;
+    }
+    merged
+}
+
+/// The character that closes the quotation open at `start`, or `None` when the paragraph never
+/// closes it. `start` sits inside the innermost open quotation, so its own closer is the first
+/// one that brings the nesting back to zero; a nested `「`…`」` consumes its own closer first.
+fn quote_closer_after(chars: &[char], start: usize, parity: &QuoteParity) -> Option<usize> {
+    let mut depth = 1u32;
+    for (index, ch) in chars.iter().copied().enumerate().skip(start) {
+        match ch {
+            '“' | '「' | '『' => depth += 1,
+            '"' if !parity.dquote_open_before(index) => depth += 1,
+            '”' | '」' | '』' | '"' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The sentence ends between two positions, counted as runs so `？！` or `...` is one end.
+fn inner_terminals(chars: &[char], start: usize, end: usize) -> usize {
+    let mut count = 0;
+    let mut index = start;
+    while index < end {
+        if is_terminal_mark(chars[index]) {
+            count += 1;
+            while index < end && is_terminal_mark(chars[index]) {
+                index += 1;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    count
 }
 
 fn is_terminal_mark(ch: char) -> bool {
@@ -3407,6 +3615,92 @@ mod tests {
         }
     }
 
+    /// fxr1 R-B (PDF only): a unit that is nothing but a numbering token is not a sentence.
+    /// A list marker, a reference year and a caption label are attached to the text that
+    /// follows them in the same paragraph; a real one-word sentence and a trailing number
+    /// stay where they are, and a non-PDF format keeps the old boundaries.
+    #[test]
+    fn pdf_bare_numbering_is_attached_to_the_unit_that_follows_it() {
+        for (text, expected) in [
+            (
+                "The section ends here. 1. Introduction. We study two factors.",
+                vec![
+                    "The section ends here.",
+                    "1. Introduction.",
+                    "We study two factors.",
+                ],
+            ),
+            (
+                "The list is long. 2.2. Model architecture. The next step follows.",
+                vec![
+                    "The list is long.",
+                    "2.2. Model architecture.",
+                    "The next step follows.",
+                ],
+            ),
+            (
+                "The entries follow. 2016. A study of invented tests. The next entry follows.",
+                vec![
+                    "The entries follow.",
+                    "2016. A study of invented tests.",
+                    "The next entry follows.",
+                ],
+            ),
+            (
+                "The entries follow. (2016). A study of invented tests. The next entry follows.",
+                vec![
+                    "The entries follow.",
+                    "(2016). A study of invented tests.",
+                    "The next entry follows.",
+                ],
+            ),
+            (
+                "The list is long. iv. The fourth step. Then the proof ends.",
+                vec![
+                    "The list is long.",
+                    "iv. The fourth step.",
+                    "Then the proof ends.",
+                ],
+            ),
+            (
+                "The values are listed below. Table 2. Results by year. The trend is clear.",
+                vec![
+                    "The values are listed below.",
+                    "Table 2. Results by year.",
+                    "The trend is clear.",
+                ],
+            ),
+            (
+                "The answer is 42. It holds.",
+                vec!["The answer is 42.", "It holds."],
+            ),
+            ("Yes. It does.", vec!["Yes.", "It does."]),
+            ("The list ends here. 3.", vec!["The list ends here.", "3."]),
+        ] {
+            let mut document = document(vec![section("s", None, text, Vec::new())]);
+            document.media_type = MediaType("application/pdf".into());
+            assert_eq!(pdf6g_sentences(&document), vec![expected], "{text}");
+        }
+
+        // The attachment is PDF-only: every other format keeps the old boundaries.
+        let mut document = document(vec![section(
+            "s",
+            None,
+            "The section ends here. 1. Introduction. We study two factors.",
+            Vec::new(),
+        )]);
+        document.media_type = MediaType("text/markdown".into());
+        assert_eq!(
+            pdf6g_sentences(&document),
+            vec![vec![
+                "The section ends here.",
+                "1.",
+                "Introduction.",
+                "We study two factors.",
+            ]]
+        );
+    }
+
     /// sgr1 R-4 (PDF only): journal abbreviations chain inside a citation, and the
     /// cross-reference abbreviations keep the `etc` shape - a real sentence can still end
     /// with `Sec.`/`App.` before an uppercase word. `et al.` stays non-terminal before `(`
@@ -3566,6 +3860,113 @@ mod tests {
             (
                 "'I don't know.' He nodded.",
                 vec!["'I don't know.'", "He nodded."],
+            ),
+        ] {
+            let document = document(vec![section("s", None, text, Vec::new())]);
+            assert_eq!(pdf6g_sentences(&document), vec![expected], "{text}");
+        }
+    }
+
+    /// fq7: a sentence boundary that falls inside an open quotation moves to after the quote
+    /// that closes it, so a closing quote never opens the next unit. A quotation of up to three
+    /// sentences joins the clause that introduces it; a longer one keeps its inner splits.
+    #[test]
+    fn a_boundary_inside_an_open_quotation_moves_after_the_closing_quote() {
+        for (text, expected) in [
+            // The owner-book shape: a two-sentence speech inside one paragraph.
+            (
+                "他说：“你好。我是谁？”然后走了。",
+                vec!["他说：“你好。我是谁？”", "然后走了。"],
+            ),
+            // Three sentences still join; the narration after the quote splits as before.
+            (
+                "他笑道：“甲一。乙二。丙三。”说完便走了。",
+                vec!["他笑道：“甲一。乙二。丙三。”", "说完便走了。"],
+            ),
+            // Four inner sentences are a long speech: the inner splits stay, and the last one
+            // keeps the closing quote (scl1 already absorbs a closer behind a terminal).
+            (
+                "他说：“甲一。乙二。丙三。丁四。”然后走了。",
+                vec!["他说：“甲一。", "乙二。", "丙三。", "丁四。”", "然后走了。"],
+            ),
+            // The corner quotes `「」` and `『』` close the same way as `”`.
+            (
+                "他说：「你好。我是谁？」然后走了。",
+                vec!["他说：「你好。我是谁？」", "然后走了。"],
+            ),
+            (
+                "他说：『你好。我是谁？』然后走了。",
+                vec!["他说：『你好。我是谁？』", "然后走了。"],
+            ),
+            // English, straight quotes: the interjection and the sentence after it are one
+            // speech, and the narration after the closing quote is its own unit.
+            (
+                "He said \"Stop. Now.\" Then he left.",
+                vec!["He said \"Stop. Now.\"", "Then he left."],
+            ),
+            (
+                "“Heavens! What a day!” she said.",
+                vec!["“Heavens! What a day!”", "she said."],
+            ),
+            // A comma behind the moved boundary continues the sentence: the quote is not a
+            // sentence end when a comma follows it.
+            (
+                "他说：“你好。我是谁？”，大家点头。",
+                vec!["他说：“你好。我是谁？”，大家点头。"],
+            ),
+            // The long-quote guard, second half: a Latin speech of two very long sentences would
+            // make one 300+ character unit, so it keeps its inner split (and its closer stays
+            // behind the last sentence, as it always did).
+            (
+                "He said \"Alpha one is a deliberately long opening sentence of an invented \
+speech that runs on and on, indeed well past the point where a reader wants it to stop. \
+Beta two is the second sentence of that same invented speech, and it too runs on and on, \
+indeed well past the point where a reader wants it to stop.\" Then he left.",
+                vec![
+                    "He said \"Alpha one is a deliberately long opening sentence of an invented \
+speech that runs on and on, indeed well past the point where a reader wants it to stop.",
+                    "Beta two is the second sentence of that same invented speech, and it too runs \
+on and on, indeed well past the point where a reader wants it to stop.\"",
+                    "Then he left.",
+                ],
+            ),
+        ] {
+            let document = document(vec![section("s", None, text, Vec::new())]);
+            assert_eq!(pdf6g_sentences(&document), vec![expected], "{text}");
+        }
+    }
+
+    /// fq7 negatives: a quotation that never closes in the paragraph keeps its inner splits,
+    /// and a nested quotation closes at its own closer, never at the inner one's.
+    #[test]
+    fn an_unclosed_or_nested_quotation_keeps_the_boundary_where_it_is() {
+        for (text, expected) in [
+            // The quotation never closes: nothing moves.
+            (
+                "他说：“你好。我是谁？然后走了。",
+                vec!["他说：“你好。", "我是谁？", "然后走了。"],
+            ),
+            // Nested: `「」` closes the inner quotation, so the boundary stops at `」` and the
+            // outer `”` keeps its place after the sentence it closes - unchanged behaviour.
+            (
+                "他说：“她喊道「甲一。乙二。」就走了。”然后大家都笑了。",
+                vec![
+                    "他说：“她喊道「甲一。乙二。」",
+                    "就走了。”",
+                    "然后大家都笑了。",
+                ],
+            ),
+            // Nested and never closed by the outer quote: the boundary moves behind the inner
+            // `」`, which is the closer of the quotation the boundary fell inside.
+            (
+                "他说：“她喊道「甲一。乙二。」就走了。",
+                vec!["他说：“她喊道「甲一。乙二。」", "就走了。"],
+            ),
+            // A straight quote that opens the next speech is not a closer, so it does not
+            // move the boundary of the speech before it.
+            (
+                "He said \"Stop.\" \"Now go.\" Then he left.",
+                vec!["He said \"Stop.\"", "\"Now go.\"", "Then he left."],
             ),
         ] {
             let document = document(vec![section("s", None, text, Vec::new())]);

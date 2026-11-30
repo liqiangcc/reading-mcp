@@ -5,9 +5,9 @@
 use lopdf::content::{Content, Operation};
 use lopdf::{Bookmark, Document as PdfDocument, Object, ObjectId, Stream, dictionary, text_string};
 use reading_mcp::application::ports::Parser;
+use reading_mcp::application::ports::RetrievedResource;
 use reading_mcp::domain::{Document, DocumentSource, MediaType};
 use reading_mcp::parsing::PdfParser;
-use reading_mcp::application::ports::RetrievedResource;
 
 /// One `BT`/`Tf`/`Td`/`Tj`/`ET` line per string, stacked down the page: every block is one
 /// extracted line, so a page of `["first line", "second line"]` extracts as
@@ -35,10 +35,7 @@ fn bytes_lines_page_operations(font: &str, lines: &[Vec<u8>]) -> Vec<Operation> 
             Operation::new("Td", vec![72.into(), (700 - index as i64 * 14).into()]),
             Operation::new(
                 "Tj",
-                vec![Object::String(
-                    line.clone(),
-                    lopdf::StringFormat::Literal,
-                )],
+                vec![Object::String(line.clone(), lopdf::StringFormat::Literal)],
             ),
             Operation::new("ET", vec![]),
         ]);
@@ -83,7 +80,10 @@ fn cjk_fixture(
             })
             .collect()
     };
-    (dictionary! { "Font" => dictionary! { "F1" => font_id } }, encode)
+    (
+        dictionary! { "Font" => dictionary! { "F1" => font_id } },
+        encode,
+    )
 }
 
 /// The fixture PDF: top-level outline entries at the given pages, so the native-TOC builder
@@ -236,15 +236,14 @@ async fn a_sentence_across_the_page_break_is_one_unit() {
     let document = parse_bytes(bytes).await;
     let texts = sentence_texts(&document);
     assert!(
-        texts.iter().any(|text| {
-            text.contains("value") && text.contains("factors incorporating")
-        }),
+        texts
+            .iter()
+            .any(|text| { text.contains("value") && text.contains("factors incorporating") }),
         "the sentence did not survive the page break as one unit: {texts:?}"
     );
     assert!(
-        !texts
-            .iter()
-            .any(|text| text.trim() == "Our three-factor model includes the market factor as well as size and value"),
+        !texts.iter().any(|text| text.trim()
+            == "Our three-factor model includes the market factor as well as size and value"),
         "the sentence reached the reader in two units: {texts:?}"
     );
 }
@@ -312,7 +311,10 @@ async fn a_cjk_continuation_across_the_break_is_one_sentence() {
             resources.clone(),
         ),
         (
-            bytes_lines_page_operations("F1", &[right_first.clone(), encode("中文研究定价效率市场")]),
+            bytes_lines_page_operations(
+                "F1",
+                &[right_first.clone(), encode("中文研究定价效率市场")],
+            ),
             resources.clone(),
         ),
         (
@@ -347,7 +349,10 @@ async fn a_table_page_in_between_is_not_joined_into_prose() {
         &[
             &["One", "Table 7 summarises the results"],
             &["Two", "Method Alpha 0.42 0.31", "Method Beta 0.51 0.22"],
-            &["As the last column shows, the gaps are small.", "and the caption sentence continues."],
+            &[
+                "As the last column shows, the gaps are small.",
+                "and the caption sentence continues.",
+            ],
         ],
         &["One"],
     );
@@ -368,4 +373,3 @@ async fn a_table_page_in_between_is_not_joined_into_prose() {
         "the capitalised caption opener was joined into the table: {joined:?}"
     );
 }
-

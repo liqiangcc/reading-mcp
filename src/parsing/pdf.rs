@@ -158,11 +158,7 @@ fn page_break_separator(left: &str, right: &str) -> &'static str {
 }
 
 fn continues_across_page_break(left: &str, right: &str) -> bool {
-    let left_last_line = left
-        .rsplit('\n')
-        .next()
-        .unwrap_or(left)
-        .trim();
+    let left_last_line = left.rsplit('\n').next().unwrap_or(left).trim();
     let right_first_line = right.split('\n').next().unwrap_or(right).trim();
     if left_last_line.is_empty() || right_first_line.is_empty() {
         return false;
@@ -1389,9 +1385,7 @@ fn build_toc_sections_inner(
                 // its page, the next piece starts the next page, and the two are consecutive.
                 // A mid-page cut (a heading boundary) keeps the blank line it always had.
                 let separator = match previous_piece {
-                    Some((previous_page, previous_text))
-                        if page.number == previous_page + 1 =>
-                    {
+                    Some((previous_page, previous_text)) if page.number == previous_page + 1 => {
                         page_break_separator(previous_text.trim_end(), piece.trim_start())
                     }
                     _ => "\n\n",
@@ -3564,14 +3558,35 @@ mod tests {
     /// and the right line opens with lower case, a closing bracket, a digit or CJK prose.
     #[test]
     fn the_page_break_rule_knows_a_continuation_from_a_new_paragraph() {
-        assert!(continues_across_page_break("the returns on", "5 percent are significant"));
-        assert!(continues_across_page_break("the factor as well as size", "incorporating the elements"));
-        assert!(continues_across_page_break("(as we show in", ") the appendix) the proof"));
-        assert!(continues_across_page_break("本章讨论了中国股市的", "收益率与风险因子的关系问题"));
-        assert!(!continues_across_page_break("the returns on 5.", "The next section concludes"));
-        assert!(!continues_across_page_break("ends here.", "lower case starts a paragraph"));
+        assert!(continues_across_page_break(
+            "the returns on",
+            "5 percent are significant"
+        ));
+        assert!(continues_across_page_break(
+            "the factor as well as size",
+            "incorporating the elements"
+        ));
+        assert!(continues_across_page_break(
+            "(as we show in",
+            ") the appendix) the proof"
+        ));
+        assert!(continues_across_page_break(
+            "本章讨论了中国股市的",
+            "收益率与风险因子的关系问题"
+        ));
+        assert!(!continues_across_page_break(
+            "the returns on 5.",
+            "The next section concludes"
+        ));
+        assert!(!continues_across_page_break(
+            "ends here.",
+            "lower case starts a paragraph"
+        ));
         assert!(!continues_across_page_break("no terminal", "Introduction"));
-        assert!(!continues_across_page_break("no terminal", "2.1 Related work"));
+        assert!(!continues_across_page_break(
+            "no terminal",
+            "2.1 Related work"
+        ));
         assert!(!continues_across_page_break("本章小结", "结论"));
         assert!(ends_with_sentence_terminal("quoted words."));
         assert!(ends_with_sentence_terminal("bracketed.)"));
@@ -3595,7 +3610,10 @@ mod tests {
              incorporating the China-specific elements. For comparison, we construct more."
         );
         // One paragraph (no blank line), so the sentence is not cut at the page break.
-        assert!(!content.contains("\n\n"), "the join left a blank line: {content:?}");
+        assert!(
+            !content.contains("\n\n"),
+            "the join left a blank line: {content:?}"
+        );
     }
 
     /// pgf PR-2: a heading at the top of the right page is not lower case, a closer, a digit or
@@ -3609,7 +3627,10 @@ mod tests {
         let entries = toc_test_entries(&[(1, "Chapter", 1)]);
         let (sections, _) = build_toc_sections(&entries, &pages);
         let content = flatten_toc_sections(&sections)[0].2.clone();
-        assert!(content.contains("\n\nResults"), "the heading was joined: {content:?}");
+        assert!(
+            content.contains("\n\nResults"),
+            "the heading was joined: {content:?}"
+        );
     }
 
     /// pgf PR-2: a page ending at a sentence terminal keeps the blank line even when the next
@@ -3623,7 +3644,10 @@ mod tests {
         let entries = toc_test_entries(&[(1, "Chapter", 1)]);
         let (sections, _) = build_toc_sections(&entries, &pages);
         let content = flatten_toc_sections(&sections)[0].2.clone();
-        assert!(content.contains("page.\n\nThe next"), "the paragraphs joined: {content:?}");
+        assert!(
+            content.contains("page.\n\nThe next"),
+            "the paragraphs joined: {content:?}"
+        );
     }
 
     /// pgf PR-2: a CJK sentence crossing the break joins when the right page opens with CJK
@@ -3637,12 +3661,18 @@ mod tests {
         let entries = toc_test_entries(&[(1, "第一章", 1)]);
         let (sections, _) = build_toc_sections(&entries, &pages);
         let content = flatten_toc_sections(&sections)[0].2.clone();
-        assert!(content.contains("效率\n以及"), "the CJK sentence split: {content:?}");
+        assert!(
+            content.contains("效率\n以及"),
+            "the CJK sentence split: {content:?}"
+        );
 
         let pages = toc_test_pages(&["第一章\n前文尚未结束的句子", "结论\n全章总结如下。"]);
         let (sections, _) = build_toc_sections(&entries, &pages);
         let content = flatten_toc_sections(&sections)[0].2.clone();
-        assert!(content.contains("\n\n结论"), "the CJK heading joined: {content:?}");
+        assert!(
+            content.contains("\n\n结论"),
+            "the CJK heading joined: {content:?}"
+        );
     }
 
     /// pgf PR-2: a figure or table page does not become prose — a table row is upper case or

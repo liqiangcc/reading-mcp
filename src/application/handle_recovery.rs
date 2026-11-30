@@ -5,6 +5,13 @@
 //! the new one and answer with a remap. This object performs that re-ingest through the ordinary
 //! `open_document` pipeline, serialized per server so concurrent stale reads do not parse the same
 //! source twice.
+//!
+//! A row written by *another* fingerprint is a deploy to recover from; a row carrying the
+//! in-progress sentinel is a write that has not finished, and is never recovered from here. The
+//! write that set it is already producing exactly those rows, and a read that started a second
+//! ingest would re-arm the marker after `open` had answered — so a client reading alongside an
+//! `open` with refresh would find the document unreadable again for another whole write. Such a
+//! read answers `not_opened`, exactly as it would for a document that was never opened.
 
 use std::sync::Arc;
 
@@ -12,7 +19,8 @@ use tokio::sync::Mutex;
 
 use crate::application::open_document::{OpenDocumentCommand, OpenDocumentUseCase};
 use crate::application::ports::{
-    DocumentKeyRow, DocumentRepository, RetrievalOptions, TextUnitIndex,
+    DocumentKeyRow, DocumentRepository, INGEST_IN_PROGRESS_FINGERPRINT, RetrievalOptions,
+    TextUnitIndex,
 };
 use crate::application::reading_error::ReadingError;
 use crate::application::short_handle::handle_checksum;
@@ -47,6 +55,18 @@ impl HandleRecovery {
         fingerprint == Some(self.ingest_fingerprint.as_str())
     }
 
+    /// Whether this row is a write that has not finished: the sentinel a chunked ingest sets in its
+    /// first transaction and replaces with the completion marker in its last. A crash leaves it
+    /// behind, and the startup cleanup removes the partial rows it guards.
+    ///
+    /// It is never a fingerprint to re-ingest from. Nothing is stale about those rows — they are
+    /// being written right now — and re-ingesting them costs a whole second parse and write that
+    /// sets the sentinel again, which is what kept a concurrent reader from reading the document
+    /// long after its `open` had answered.
+    fn in_progress(row: &DocumentKeyRow) -> bool {
+        row.ingest_fingerprint.as_deref() == Some(INGEST_IN_PROGRESS_FINGERPRINT)
+    }
+
     /// The current document row behind `doc_key`, re-ingesting the stored source first when the
     /// row was written by another ingest fingerprint.
     pub(crate) async fn current_row(
@@ -56,7 +76,7 @@ impl HandleRecovery {
         let Some(row) = self.text_unit_index.document_key_row(doc_key).await? else {
             return Ok(None);
         };
-        if self.accepts(row.ingest_fingerprint.as_deref()) {
+        if self.accepts(row.ingest_fingerprint.as_deref()) || Self::in_progress(&row) {
             return Ok(Some(row));
         }
 
@@ -64,7 +84,9 @@ impl HandleRecovery {
         let Some(mut row) = self.text_unit_index.document_key_row(doc_key).await? else {
             return Ok(None);
         };
-        if self.accepts(row.ingest_fingerprint.as_deref()) {
+        // A write may have started while this read waited: accept its completion marker, and never
+        // parse a document that another ingest is writing.
+        if self.accepts(row.ingest_fingerprint.as_deref()) || Self::in_progress(&row) {
             return Ok(Some(row));
         }
 

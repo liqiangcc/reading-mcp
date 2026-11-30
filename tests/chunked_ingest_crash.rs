@@ -259,6 +259,38 @@ impl Server {
 }
 
 // ------------------------------------------------------------------------------------------------
+// One read answer, judged.
+// ------------------------------------------------------------------------------------------------
+
+/// The text one `read` was served, or the not-ready code it failed with.
+///
+/// A read that arrives while the document is being written may answer `not_opened`,
+/// `unknown_handle` or `stale_handle`, and nothing else: another error code, an unparsable payload
+/// or an answer with no text is a contract failure, and it panics here with the whole payload in
+/// the message.
+fn read_answer(message: &Value, handle: &str) -> Result<String, String> {
+    let result = &message["result"];
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a read of {handle} answers text: {message}"));
+    if result["isError"].as_bool() == Some(true) {
+        let payload: Value =
+            serde_json::from_str(text).unwrap_or_else(|_| json!({"error": "unparsed"}));
+        let code = payload["error"].as_str().unwrap_or("unparsed").to_owned();
+        assert!(
+            matches!(
+                code.as_str(),
+                "not_opened" | "unknown_handle" | "stale_handle"
+            ),
+            "a read during the re-ingest may only fail as not-ready: {code} ({payload})"
+        );
+        return Err(code);
+    }
+    let payload: Value = serde_json::from_str(text).expect("read payload");
+    Ok(payload["text"].as_str().unwrap_or("").to_owned())
+}
+
+// ------------------------------------------------------------------------------------------------
 // SQLite inspection of the state database.
 // ------------------------------------------------------------------------------------------------
 
@@ -560,7 +592,17 @@ async fn a_concurrent_reader_never_sees_partial_or_mixed_sections() {
     let mut errors: HashMap<String, usize> = HashMap::new();
     let mut successes = 0usize;
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(15) {
+    while started.elapsed() < Duration::from_secs(60) {
+        // The re-ingest is over when its answer arrives. That is the only signal this test waits
+        // on: the moment `open` answers, the document has to read as it did before.
+        if server
+            .responses
+            .lock()
+            .expect("responses")
+            .contains_key(&refresh)
+        {
+            break;
+        }
         // Keep a few reads in flight all the time.
         while read_ids.len() < 4 {
             let handle = &handles[handle_index % handles.len()];
@@ -585,17 +627,6 @@ async fn a_concurrent_reader_never_sees_partial_or_mixed_sections() {
         }
         if arrived.is_empty() {
             tokio::time::sleep(Duration::from_millis(2)).await;
-            if server
-                .responses
-                .lock()
-                .expect("responses")
-                .contains_key(&refresh)
-            {
-                // The re-ingest is over; keep reading a moment longer, then stop.
-                if started.elapsed() > Duration::from_secs(3) {
-                    break;
-                }
-            }
             continue;
         }
         for id in arrived {
@@ -606,35 +637,22 @@ async fn a_concurrent_reader_never_sees_partial_or_mixed_sections() {
             let (_, handle) = read_ids.remove(position);
             let message = server.wait(id, Duration::from_secs(1)).await;
             reads += 1;
-            let result = &message["result"];
-            let text = result["content"][0]["text"].as_str().unwrap_or("");
-            if result["isError"].as_bool() == Some(true) {
-                let payload: Value =
-                    serde_json::from_str(text).unwrap_or_else(|_| json!({"error": "unparsed"}));
-                let code = payload["error"].as_str().unwrap_or("unparsed").to_owned();
-                assert!(
-                    matches!(
-                        code.as_str(),
-                        "not_opened" | "unknown_handle" | "stale_handle"
-                    ),
-                    "a read during the re-ingest may only fail as not-ready: {code} ({payload})"
-                );
-                *errors.entry(code).or_default() += 1;
-            } else {
-                let payload: Value = serde_json::from_str(text).expect("read payload");
-                let answer_text = payload["text"].as_str().unwrap_or("");
-                if !answer_text.is_empty() {
-                    let expected = correct.get(&handle).unwrap_or_else(|| {
-                        panic!(
-                            "{handle} answered non-empty text it never read before: {answer_text}"
-                        )
-                    });
-                    assert_eq!(
-                        answer_text, expected,
-                        "a successful read never answers partial or mixed text for {handle}"
-                    );
+            match read_answer(&message, &handle) {
+                Err(code) => *errors.entry(code).or_default() += 1,
+                Ok(answer_text) => {
+                    if !answer_text.is_empty() {
+                        let expected = correct.get(&handle).unwrap_or_else(|| {
+                            panic!(
+                                "{handle} answered non-empty text it never read before: {answer_text}"
+                            )
+                        });
+                        assert_eq!(
+                            answer_text, *expected,
+                            "a successful read never answers partial or mixed text for {handle}"
+                        );
+                    }
+                    successes += 1;
                 }
-                successes += 1;
             }
         }
     }
@@ -653,13 +671,147 @@ async fn a_concurrent_reader_never_sees_partial_or_mixed_sections() {
     );
     assert!(reads > 20, "the window held many reads: {reads}");
     assert!(successes > 0, "reads kept being served: {successes}");
-    for handle in correct.keys().take(5) {
-        let answer = server.read(handle).await;
-        assert_eq!(
-            answer["text"].as_str().expect("text"),
-            correct[handle],
-            "after the re-ingest every handle reads exactly what it read before"
+    // From this answer on — not one millisecond later — every handle reads exactly what it read
+    // before. The reads below are the wait: there is no sleep and no settling window, so a write
+    // that the read path started behind `open`'s back shows up as a failed read instead of as a
+    // check that happens to run after it has finished.
+    let settled = Instant::now() + Duration::from_secs(3);
+    let mut served = 0usize;
+    while Instant::now() < settled {
+        for handle in correct.keys().take(5) {
+            let answer = server.read(handle).await;
+            assert_eq!(
+                answer["text"].as_str().unwrap_or_else(|| panic!(
+                    "after the re-ingest {handle} must read its text, not {answer}"
+                )),
+                correct[handle],
+                "after the re-ingest every handle reads exactly what it read before"
+            );
+            served += 1;
+        }
+    }
+    assert!(served > 0, "reads kept being served after the re-ingest");
+    server.kill().await;
+}
+
+/// The same contract, hammered: an `open` with refresh, then an immediate read, many times over.
+///
+/// A client that keeps reading while `open` re-ingests the same document must not make the server
+/// start a second ingest of it. That write re-arms the in-progress marker *after* `open` has
+/// already answered, so the document stops reading for another whole write — which is exactly how
+/// a read issued after the re-ingest answered without text. Here `open`'s answer is the only
+/// completion signal: no sleep, no settling window, and every round reads the whole walked prefix
+/// as soon as it arrives.
+#[tokio::test]
+async fn every_open_refresh_is_readable_the_moment_it_returns() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root = directory.path();
+    let book = root.join("hammer-book.epub");
+    std::fs::write(&book, epub_with_chapters(12)).expect("book fixture");
+    let state = root.join("hammer-state");
+
+    let mut server = Server::spawn(root, &state, "1").await;
+    let opened = server
+        .open_book(&book, false, Duration::from_secs(180))
+        .await;
+    let doc = opened["doc"].as_str().expect("doc handle").to_owned();
+    let mut correct: HashMap<String, String> = HashMap::new();
+    let mut current = doc.clone();
+    for _ in 0..12 {
+        let answer = server.read(&current).await;
+        let Some(next) = answer["next"].as_str() else {
+            break;
+        };
+        correct.insert(
+            current.clone(),
+            answer["text"].as_str().unwrap_or("").to_owned(),
         );
+        current = next.to_owned();
+    }
+    assert!(correct.len() > 5, "the walk produced handles");
+
+    for round in 0..3 {
+        let refresh = server
+            .send(
+                "tools/call",
+                json!({"name": "open", "arguments": {"source": book.to_string_lossy(), "refresh": true}}),
+            )
+            .await;
+        // Reads in flight for the whole re-ingest: what a concurrent client does while it waits.
+        let mut pending: Vec<(u64, String)> = Vec::new();
+        let mut handle_index = 0usize;
+        loop {
+            if server
+                .responses
+                .lock()
+                .expect("responses")
+                .contains_key(&refresh)
+            {
+                break;
+            }
+            while pending.len() < 3 {
+                let handle = correct
+                    .keys()
+                    .nth(handle_index % correct.len())
+                    .expect("a handle")
+                    .clone();
+                handle_index += 1;
+                let id = server
+                    .send(
+                        "tools/call",
+                        json!({"name": "read", "arguments": {"from": handle}}),
+                    )
+                    .await;
+                pending.push((id, handle));
+            }
+            let mut arrived: Vec<(u64, String)> = Vec::new();
+            {
+                let responses = server.responses.lock().expect("responses");
+                pending.retain(|(id, handle)| {
+                    if responses.contains_key(id) {
+                        arrived.push((*id, handle.clone()));
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            for (id, handle) in arrived {
+                let message = server.wait(id, Duration::from_secs(60)).await;
+                if let Ok(text) = read_answer(&message, &handle)
+                    && !text.is_empty()
+                {
+                    assert_eq!(
+                        text, correct[&handle],
+                        "round {round}: a read during the re-ingest never answers other text for {handle}"
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        let refreshed = server.wait(refresh, Duration::from_secs(120)).await;
+        let payload: Value = serde_json::from_str(
+            refreshed["result"]["content"][0]["text"]
+                .as_str()
+                .expect("refresh answer"),
+        )
+        .expect("refresh payload");
+        assert_eq!(
+            payload["doc"].as_str().expect("doc"),
+            doc,
+            "round {round}: the re-ingest of the same bytes keeps the document handle"
+        );
+        for handle in correct.keys() {
+            let answer = server.read(handle).await;
+            assert_eq!(
+                answer["text"].as_str().unwrap_or_else(|| panic!(
+                    "round {round}: {handle} must read its text right after the re-ingest, not {answer}"
+                )),
+                correct[handle],
+                "round {round}: after the re-ingest every handle reads exactly what it read before"
+            );
+        }
     }
     server.kill().await;
 }

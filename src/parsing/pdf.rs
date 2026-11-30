@@ -149,8 +149,10 @@ impl PageFragments {
 /// continuation — lower case, a closing bracket, a digit, or a CJK character that is not a
 /// heading. Both pieces are already trimmed of their page furniture, so the test reads the
 /// prose, not the page number.
-fn page_break_separator(left: &str, right: &str) -> &'static str {
-    if continues_across_page_break(left, right) && join_keeps_paragraphs_eligible(left, right) {
+fn page_break_separator(left: &str, right: &str, open_paragraph: &str) -> &'static str {
+    if continues_across_page_break(left, right)
+        && join_keeps_paragraphs_eligible(open_paragraph, right)
+    {
         "\n"
     } else {
         "\n\n"
@@ -159,25 +161,34 @@ fn page_break_separator(left: &str, right: &str) -> &'static str {
 
 /// The join must never manufacture a coarse verdict. Paragraph eligibility for fallback PDF
 /// prose is judged by the missing-space glue, doubled-token and bibliographic rules
-/// (`src/domain/segmentation.rs`), and merging two pages concentrates their extraction noise
-/// into one paragraph: two pages with two glue events each are both fine apart and coarse
-/// together. The rehearsal here mirrors the segmentation's own per-paragraph and per-sentence
-/// passes exactly (same counts, same thresholds, same exemptions): a join is allowed only when
-/// each side would stay sentence-eligible on its own and the merged text still would. When
-/// either side already carries enough noise to fail alone, the break keeps its blank line —
-/// the sentence across it was never going to reach the reader as sentences anyway.
+/// (`src/domain/segmentation.rs`), and merging pages concentrates their extraction noise into
+/// one paragraph: two pages with two glue events each are both fine apart and coarse together.
+/// The rehearsal mirrors the segmentation's own per-paragraph and per-sentence passes exactly
+/// (same counts, same thresholds, same exemptions) on the paragraph the join would actually
+/// produce: `left` is the whole open paragraph so far, not only the previous page, so a chain
+/// of individually clean joins cannot add up to a coarse paragraph — the verdict of the final
+/// paragraph is the verdict of the last rehearsal. The merged paragraph must stay
+/// sentence-eligible, full stop: joining an already-coarse piece with a clean one is not
+/// neutral, because the merge drags the clean side's text into the coarse unit, and when both
+/// sides are already coarse the reader gains nothing either way. Otherwise the break keeps its
+/// blank line.
 fn join_keeps_paragraphs_eligible(left: &str, right: &str) -> bool {
     use crate::domain::segmentation_rehearsal as rehearsal;
-    if !rehearsal::paragraph_is_sentence_eligible(left)
-        || !rehearsal::paragraph_is_sentence_eligible(right)
-    {
-        return false;
-    }
     let mut merged = String::with_capacity(left.len() + right.len() + 1);
     merged.push_str(left);
     merged.push('\n');
     merged.push_str(right);
     rehearsal::paragraph_is_sentence_eligible(&merged)
+}
+
+/// The slice of the section content that forms the paragraph currently open at the page break:
+/// everything since the last blank line. This is what the rehearsal must judge, because the
+/// join's newline merges into exactly this paragraph.
+fn open_paragraph_tail(content: &str) -> &str {
+    match content.rfind("\n\n") {
+        Some(index) => &content[index + 2..],
+        None => content,
+    }
 }
 
 fn continues_across_page_break(left: &str, right: &str) -> bool {
@@ -1156,7 +1167,7 @@ fn content_and_bindings_from_fragments(
         if !content.is_empty() {
             let separator = match previous {
                 Some((previous_page, previous_fragment)) if *page == previous_page + 1 => {
-                    page_break_separator(previous_fragment, fragment)
+                    page_break_separator(previous_fragment, fragment, open_paragraph_tail(&content))
                 }
                 _ => "\n\n",
             };
@@ -1413,7 +1424,11 @@ fn build_toc_sections_inner(
                 // while a clean long sentence may legitimately span three pages.
                 let separator = match previous_piece {
                     Some((previous_page, previous_text)) if page.number == previous_page + 1 => {
-                        page_break_separator(previous_text.trim_end(), piece.trim_start())
+                        page_break_separator(
+                            previous_text.trim_end(),
+                            piece.trim_start(),
+                            open_paragraph_tail(&content),
+                        )
                     }
                     _ => "\n\n",
                 };

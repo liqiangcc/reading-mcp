@@ -14,8 +14,8 @@ use crate::domain::NormalizedTextRange;
 
 use super::segmentation::{
     FallbackGuardProfile, classify_fallback_paragraph_content, contains_doubled_character_token,
-    count_glue_events, has_bibliographic_metadata_run, paragraph_is_references_block,
-    repeated_name_tokens, sentence_ranges,
+    count_glue_events, has_bibliographic_metadata_run, looks_like_caption_table_block,
+    paragraph_is_references_block, repeated_name_tokens, sentence_ranges,
 };
 
 use super::text_unit::ParagraphContentClass;
@@ -38,6 +38,12 @@ pub(crate) fn paragraph_is_sentence_eligible(text: &str) -> bool {
         return false;
     }
     let guard = FallbackGuardProfile::PdfProse;
+    // The PDF-7a caption-table verdict of #334 runs before the guard in the segmentation and
+    // turns the paragraph coarse without any guard evidence, so the rehearsal must mirror it:
+    // a caption line over a numeric body is a table, and a table is never sentenced.
+    if looks_like_caption_table_block(text) {
+        return false;
+    }
     let references_block = paragraph_is_references_block(text, guard);
     if contains_doubled_character_token(text)
         || (has_bibliographic_metadata_run(text, guard) && !references_block)

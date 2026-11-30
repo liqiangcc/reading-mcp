@@ -1681,7 +1681,9 @@ const CAPTION_TABLE_CAPTION_LINES: usize = 2;
 /// head or a line of prose above a caption is a paragraph the extractor merged around a figure, and
 /// calling the whole merge a table would hide its prose; a header row is a row of cells, and the
 /// caption under it belongs to the block.
-fn looks_like_caption_table_block(text: &str) -> bool {
+/// `pub(crate)` for the PDF page-break join's coarse-verdict rehearsal.
+#[doc(hidden)]
+pub(crate) fn looks_like_caption_table_block(text: &str) -> bool {
     let mut lines = text.lines().filter(|line| !line.trim().is_empty());
     let Some(first) = lines.next() else {
         return false;

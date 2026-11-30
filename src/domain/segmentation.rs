@@ -547,10 +547,10 @@ fn collect_section_segmentation(
             .slice(candidate.range)
             .expect("generated paragraph range must be a valid owner slice");
         let mut content_class = paragraph_content_class(&blocks, candidate.range, text);
-        // PDF-7a (#232): a caption line over a numeric body is a table, not prose. It is decided
-        // here, before the #139 guard, so the guard never sees the block and the reader gets one
-        // non-prose unit instead of a refused paragraph or a run of junk sentences. PDF-only, like
-        // PDF-6d/6e/6f: every other format keeps its classes.
+        // PDF-7a (#232, pdg5): a caption in a block's first two lines over a numeric body is a
+        // table, not prose. It is decided here, before the #139 guard, so the guard never sees the
+        // block and the reader gets one non-prose unit instead of a refused paragraph or a run of
+        // junk sentences. PDF-only, like PDF-6d/6e/6f: every other format keeps its classes.
         if content_class == ParagraphContentClass::ProseOrUnknown
             && guard == FallbackGuardProfile::PdfProse
             && looks_like_caption_table_block(text)
@@ -1656,26 +1656,72 @@ const CAPTION_MARKERS: [&str; 8] = [
 
 /// The measured threshold for "mostly numeric or whitespace": at least this share of a caption
 /// block's characters are digits, numeric punctuation (separators, signs, units) or whitespace.
-/// On the 133 measured inputs, 16 caption blocks reach 0.60 and every one of them is a numeric
-/// body; the highest-scoring caption over prose is 0.45 (a figure caption dense with numbers), and
-/// the blocks between 0.45 and 0.60 are table blocks whose body is a prose note, or pseudocode.
-const CAPTION_TABLE_MIN_NUMERIC_SHARE: f64 = 0.60;
+/// PDF-7a (#232) measured 0.60, where 16 caption blocks reach the bar and every one of them is a
+/// numeric body. pdg5 drops it to 0.40: on the 134 measured inputs the caption blocks between
+/// 0.40 and 0.60 are table bodies whose cells are words (a header row, a label column), and a
+/// prose paragraph that mentions a table is far below the bar.
+const CAPTION_TABLE_MIN_NUMERIC_SHARE: f64 = 0.40;
 
-/// PDF-7a (#232): a block whose first line opens with a caption marker and whose body is mostly
-/// numeric or whitespace is a table body, not prose. The #139 guard is the wrong tool for it: a
-/// table that reaches the bibliographic density is not a masthead, and splitting its caption and
-/// cells into "sentences" produces junk. It becomes the existing non-prose class `table` before
-/// the guard runs, so it is one honest coarse unit with its own label.
+/// PDF-7a (#232, pdg5): how many of a block's leading non-empty lines may open with a caption
+/// marker. A table's caption is often printed under its header row, so the second line counts
+/// too; a caption further down is body text, not the block's label.
+const CAPTION_TABLE_CAPTION_LINES: usize = 2;
+
+/// PDF-7a (#232, pdg5): a block whose first or second line opens with a caption marker and whose
+/// body is mostly numeric or whitespace is a table body, not prose. The #139 guard is the wrong
+/// tool for it: a table that reaches the bibliographic density is not a masthead, and splitting
+/// its caption and cells into "sentences" produces junk. It becomes the existing non-prose class
+/// `table` before the guard runs, so it is one honest coarse unit with its own label.
+///
+/// The second line only labels the block when the first line is a header row. A heading, a running
+/// head or a line of prose above a caption is a paragraph the extractor merged around a figure, and
+/// calling the whole merge a table would hide its prose; a header row is a row of cells, and the
+/// caption under it belongs to the block.
 fn looks_like_caption_table_block(text: &str) -> bool {
     let mut lines = text.lines().filter(|line| !line.trim().is_empty());
     let Some(first) = lines.next() else {
         return false;
     };
     // A caption over nothing is a caption, not a table: the block needs a body.
-    if lines.next().is_none() || !opens_with_caption_marker(first) {
+    let Some(second) = lines.next() else {
+        return false;
+    };
+    let caption_line = [first, second]
+        .into_iter()
+        .take(CAPTION_TABLE_CAPTION_LINES)
+        .enumerate()
+        .find(|(_, line)| opens_with_caption_marker(line));
+    let labels_the_block = match caption_line {
+        Some((0, _)) => true,
+        Some((_, _)) => looks_like_table_header_row(first),
+        None => false,
+    };
+    labels_the_block && numeric_share(text) >= CAPTION_TABLE_MIN_NUMERIC_SHARE
+}
+
+/// A table's header row is a row of cells: at least two columns separated by a run of two or more
+/// spaces (or a tab), and no sentence end. `Relationship   SPO   Class   F1` is a header row;
+/// `A. Experimental Setup` and a line of prose are not.
+fn looks_like_table_header_row(line: &str) -> bool {
+    if line.trim_end().ends_with(['.', '!', '?', ':', ';']) {
         return false;
     }
-    numeric_share(text) >= CAPTION_TABLE_MIN_NUMERIC_SHARE
+    let mut gaps = 0usize;
+    let mut run = 0usize;
+    for ch in line.trim().chars() {
+        if ch == '\t' {
+            gaps += 1;
+            run = 0;
+        } else if ch == ' ' {
+            run += 1;
+        } else {
+            if run >= 2 {
+                gaps += 1;
+            }
+            run = 0;
+        }
+    }
+    gaps >= 2
 }
 
 /// The share of a block's characters that are digits, numeric punctuation or whitespace. A table

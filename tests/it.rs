@@ -163,6 +163,9 @@ mod pdf7d_references_block;
 #[path = "pdf7e_guard_document_names.rs"]
 mod pdf7e_guard_document_names;
 
+#[path = "pdf7f_caption_second_line.rs"]
+mod pdf7f_caption_second_line;
+
 #[path = "pdf_abstract_front_matter.rs"]
 mod pdf_abstract_front_matter;
 

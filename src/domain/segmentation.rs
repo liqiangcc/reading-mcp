@@ -1498,13 +1498,22 @@ fn merge_letterless_units(
                     .expect("merged sentence ranges must stay ordered");
                 continue;
             }
-            if let Some(&next) = iter.peek() {
+            if iter.peek().is_some() {
                 // At a paragraph start there is no preceding sentence, so the debris leads
-                // the sentence that follows it.
-                let range = NormalizedTextRange::new(range.start(), next.end())
-                    .expect("merged sentence ranges must stay ordered");
-                iter.next();
-                merged.push(range);
+                // the first sentence that follows it: a run of letterless ranges is kept
+                // together and joins that sentence. When no lettered unit follows (an
+                // all-math paragraph) the whole run is one unit.
+                let mut end = range.end();
+                for next in iter.by_ref() {
+                    end = next.end();
+                    if !letterless(next) {
+                        break;
+                    }
+                }
+                merged.push(
+                    NormalizedTextRange::new(range.start(), end)
+                        .expect("merged sentence ranges must stay ordered"),
+                );
                 continue;
             }
         }
@@ -4043,6 +4052,22 @@ mod tests {
             (
                 "( 0 , \u{1D465}\u{1D465} ) . The sentence follows here.",
                 vec!["( 0 , \u{1D465}\u{1D465} ) . The sentence follows here."],
+            ),
+            // A run of letterless units at a paragraph start is kept together and joins
+            // the first lettered unit, instead of leaving a merged-but-still-letterless
+            // unit behind.
+            (
+                "( 1 ) . ( 2 ) . Then it follows.",
+                vec!["( 1 ) . ( 2 ) . Then it follows."],
+            ),
+            // The run joins only the first lettered unit: the sentences after it keep
+            // their own boundaries.
+            (
+                "( 9 ) . ( 10 ) . The first sentence. The second one.",
+                vec![
+                    "( 9 ) . ( 10 ) . The first sentence.",
+                    "The second one.",
+                ],
             ),
             // An all-math display block collapses into one unit instead of a run of junk
             // sentences.

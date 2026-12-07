@@ -12,7 +12,7 @@ pub(crate) mod handle_recovery;
 mod light_sections;
 pub mod list_directories;
 pub mod list_documents;
-mod local_path;
+pub(crate) mod local_path;
 mod locator_resolution;
 pub mod open_document;
 pub mod open_reading;

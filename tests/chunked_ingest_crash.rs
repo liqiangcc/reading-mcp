@@ -127,6 +127,17 @@ struct Server {
 
 impl Server {
     async fn spawn(root: &Path, state: &Path, chunk_sections: &str) -> Self {
+        Self::spawn_with_variant(root, state, chunk_sections, None).await
+    }
+
+    /// The test-only extraction variant changes the ingest fingerprint, so restarting a server with
+    /// it on an existing state directory is a parser deploy: every stored document goes stale.
+    async fn spawn_with_variant(
+        root: &Path,
+        state: &Path,
+        chunk_sections: &str,
+        variant: Option<&str>,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_reading-mcp"));
         command
             .env("READING_MCP_LOCAL_ROOTS", root)
@@ -140,6 +151,9 @@ impl Server {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if let Some(variant) = variant {
+            command.env("READING_MCP_TEST_EXTRACTION_VARIANT", variant);
+        }
         let mut child = command.spawn().expect("server should spawn");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = child.stdout.take().expect("stdout");
@@ -536,6 +550,156 @@ async fn a_killed_chunked_ingest_never_reads_as_complete_and_recovers_byte_ident
     for kill_at in [2, total / 2, total - 4] {
         crash_point(root, &book, kill_at, total, &reference).await;
     }
+}
+
+// ------------------------------------------------------------------------------------------------
+// The deploy-recovery test.
+// ------------------------------------------------------------------------------------------------
+
+/// The whole JSON payload one `read` answered with: the text and its `next` handle, or the error
+/// and its `retry`.
+fn read_payload(message: &Value, handle: &str) -> Value {
+    let text = message["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a read of {handle} answers text: {message}"));
+    serde_json::from_str(text).expect("read payload")
+}
+
+/// A deterministic markdown book of `sections` sections, sized so a one-section chunk write spans
+/// dozens of transactions.
+fn markdown_book(sections: usize) -> String {
+    let mut text = String::from("# Deploy Book\n");
+    for section in 0..sections {
+        text.push_str(&format!("\n## Part {section}\n\n"));
+        for paragraph in 0..3 {
+            text.push_str(&format!(
+                "Part {section} paragraph {paragraph} first sentence. \
+                 Part {section} paragraph {paragraph} second sentence.\n\n"
+            ));
+        }
+    }
+    text
+}
+
+/// A deploy recovery is a write, so a read that arrives while it re-ingests must wait for it.
+///
+/// A parser deploy leaves every stored document stale. The first read after it — read A — takes the
+/// recovery lock and re-ingests the document in chunks, and its first transaction writes the
+/// in-progress sentinel. Read B, on the same document and while that write is still running, used
+/// to see the sentinel on its pre-lock check and answer `not_opened` at once — an answer whose only
+/// advice is `open`, which during A's write is exactly the second writer the chunked write exists
+/// to prevent. B must instead wait for A's recovery and then answer what A answered.
+async fn deploy_recovery_read_waits(root: &Path, book: &Path) {
+    let state = root.join("deploy-state");
+    let database = state_database(&state);
+
+    // The pre-deploy server ingests the book under its own ingest fingerprint.
+    let mut server = Server::spawn(root, &state, "1").await;
+    let opened = server
+        .open_book(book, false, Duration::from_secs(180))
+        .await;
+    let doc = opened["doc"].as_str().expect("doc handle").to_owned();
+    let before = server.read(&doc).await;
+    assert!(
+        !before["text"].as_str().unwrap_or("").is_empty(),
+        "the pre-deploy read serves text: {before}"
+    );
+    server.kill().await;
+
+    // The deploy: the same state directory under a different ingest fingerprint.
+    let mut deployed = Server::spawn_with_variant(root, &state, "1", Some("spaces")).await;
+
+    // Read A is the first read after the deploy: it takes the recovery lock and re-ingests.
+    let a = deployed
+        .send(
+            "tools/call",
+            json!({"name": "read", "arguments": {"from": doc}}),
+        )
+        .await;
+    // Wait for the sentinel A's first transaction commits, with the rest of the write still ahead.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while sentinel_count(&database) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the recovery re-ingest never started writing"
+        );
+        assert!(
+            !deployed
+                .responses
+                .lock()
+                .expect("responses")
+                .contains_key(&a),
+            "read A answered before its re-ingest wrote the sentinel"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    // Read B arrives in the middle of that write. Several of them, all on the same document.
+    let mut pending = Vec::new();
+    for _ in 0..3 {
+        pending.push(
+            deployed
+                .send(
+                    "tools/call",
+                    json!({"name": "read", "arguments": {"from": doc}}),
+                )
+                .await,
+        );
+    }
+    let mut answers = Vec::new();
+    for id in pending {
+        let message = deployed.wait(id, Duration::from_secs(120)).await;
+        let payload = read_payload(&message, &doc);
+        assert_ne!(
+            payload["error"], "not_opened",
+            "a read during a deploy recovery waits for it, it is not told to open again: {payload}"
+        );
+        answers.push(payload);
+    }
+    // The reads could only answer after the write they waited on had committed its completion
+    // marker; a sentinel still standing here would mean B read a document mid-write.
+    assert_eq!(
+        sentinel_count(&database),
+        0,
+        "the reads were answered after the recovery completed"
+    );
+
+    let a_payload = read_payload(&deployed.wait(a, Duration::from_secs(120)).await, &doc);
+    assert_ne!(
+        a_payload["error"], "not_opened",
+        "read A recovers: {a_payload}"
+    );
+    // The deploy changed the document's identity, so A answers the remap of its stale handle. The
+    // retry target is the current handle: it reads text, which is what B could answer instead.
+    if let Some(error) = a_payload["error"].as_str() {
+        assert_eq!(error, "stale_handle", "read A: {a_payload}");
+        let retry = a_payload["retry"].clone();
+        let target = retry["from"].as_str().expect("read retry.from").to_owned();
+        assert_ne!(target, doc, "the remap target is the recovered handle");
+        let retried = deployed
+            .tool("read", json!({"from": target}), Duration::from_secs(60))
+            .await;
+        assert!(
+            !retried["text"].as_str().unwrap_or("").is_empty(),
+            "the remap target of the recovery reads text: {retried}"
+        );
+    }
+    for payload in &answers {
+        assert_eq!(
+            *payload, a_payload,
+            "a read during the recovery answers exactly what the recovery's own read answers"
+        );
+    }
+    deployed.kill().await;
+}
+
+#[tokio::test]
+async fn a_read_during_a_deploy_recovery_reingest_waits_for_it() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root = directory.path();
+    let book = root.join("deploy-book.md");
+    std::fs::write(&book, markdown_book(40)).expect("book fixture");
+    deploy_recovery_read_waits(root, &book).await;
 }
 
 // ------------------------------------------------------------------------------------------------

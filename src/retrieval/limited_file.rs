@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 
@@ -8,12 +8,13 @@ use crate::application::ports::{
 };
 use crate::domain::DocumentSource;
 
-use super::file::{media_type_for_path, source_to_path};
+use super::file::media_type_for_path;
 use super::{FileRetriever, LocalFileSourcePolicy};
 
 pub struct LimitedFileRetriever {
     inner: FileRetriever,
     max_bytes: usize,
+    roots: Vec<PathBuf>,
 }
 
 impl LimitedFileRetriever {
@@ -21,6 +22,16 @@ impl LimitedFileRetriever {
         Self {
             inner: FileRetriever,
             max_bytes,
+            roots: Vec::new(),
+        }
+    }
+
+    /// Resolves relative source names under the configured roots, in order.
+    pub fn with_roots(max_bytes: usize, roots: Vec<PathBuf>) -> Self {
+        Self {
+            inner: FileRetriever,
+            max_bytes,
+            roots,
         }
     }
 }
@@ -32,15 +43,21 @@ impl Retriever for LimitedFileRetriever {
         source: &DocumentSource,
         options: &RetrievalOptions,
     ) -> Result<RetrievedResource, ApplicationError> {
-        let path = source_to_path(source)?;
-        let canonical = tokio::fs::canonicalize(&path).await.map_err(|error| {
-            ApplicationError::RetrievalFailed(format!("{}: {error}", path.display()))
-        })?;
+        let canonical =
+            crate::application::local_path::resolve_local_source(&source.0, &self.roots).await?;
         check_local_size_limit(&canonical, self.max_bytes).await?;
-        self.inner.retrieve(source, options).await
+        let mut resource = self
+            .inner
+            .retrieve(
+                &DocumentSource(canonical.to_string_lossy().into_owned()),
+                options,
+            )
+            .await?;
+        // Keep the caller's spelling of the source; only the final source is canonical.
+        resource.source = source.clone();
+        Ok(resource)
     }
 }
-
 /// The size limit `LimitedFileRetriever` applies to a canonical local path,
 /// shared with the source-view resolver so a refused file fails the same way
 /// whether it is read for parsing or mapped for rendering.

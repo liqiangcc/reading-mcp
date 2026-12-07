@@ -126,8 +126,9 @@ pub fn build_server(
             allow_http: config.allow_http,
         },
     ));
-    let file: Arc<dyn Retriever> = Arc::new(LimitedFileRetriever::new(
+    let file: Arc<dyn Retriever> = Arc::new(LimitedFileRetriever::with_roots(
         config.resource_budget.max_document_bytes,
+        config.local_roots.clone(),
     ));
     let retriever: Arc<dyn Retriever> = Arc::new(RetrieverRouter::new(file, http));
     let retriever: Arc<dyn Retriever> = Arc::new(BudgetedRetriever::new(

@@ -57,10 +57,9 @@ impl LocalFileSourcePolicy {
             ));
         }
 
-        let path = source_to_path(source)?;
-        let canonical = tokio::fs::canonicalize(&path).await.map_err(|error| {
-            ApplicationError::RetrievalFailed(format!("{}: {error}", path.display()))
-        })?;
+        let canonical =
+            crate::application::local_path::resolve_local_source(value, &self.allowed_roots)
+                .await?;
 
         for root in &self.allowed_roots {
             let Ok(canonical_root) = tokio::fs::canonicalize(root).await else {

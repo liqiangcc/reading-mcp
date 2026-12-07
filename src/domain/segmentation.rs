@@ -4064,10 +4064,7 @@ mod tests {
             // their own boundaries.
             (
                 "( 9 ) . ( 10 ) . The first sentence. The second one.",
-                vec![
-                    "( 9 ) . ( 10 ) . The first sentence.",
-                    "The second one.",
-                ],
+                vec!["( 9 ) . ( 10 ) . The first sentence.", "The second one."],
             ),
             // An all-math display block collapses into one unit instead of a run of junk
             // sentences.

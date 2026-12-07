@@ -65,6 +65,8 @@ stdio MCP 配置示例：
 READING_MCP_LOCAL_ROOTS=/home/me/books:/home/me/docs ./target/release/reading-mcp
 ```
 
+`open` 可直接使用 `browse` 返回的相对名称：相对名称按配置顺序在每个授权 root 下解析，不依赖服务进程的 working directory；本地来源不存在或不可读时返回不可重试的 `invalid_argument`。授权 root 与请求路径都会 canonicalize，目标必须位于显式 root 内。
+
 需要远程 MCP Client 通过 HTTPS 访问时使用 HTTP binary（默认 `127.0.0.1:8787`，路径 `/mcp`，
 Bearer Token 来自 `READING_MCP_HTTP_TOKEN`）：
 

@@ -88,6 +88,9 @@ mod lexical_units_reuse;
 #[path = "light_readers.rs"]
 mod light_readers;
 
+#[path = "local_source_resolution.rs"]
+mod local_source_resolution;
+
 #[path = "media_type.rs"]
 mod media_type;
 

@@ -127,6 +127,17 @@ struct Server {
 
 impl Server {
     async fn spawn(root: &Path, state: &Path, chunk_sections: &str) -> Self {
+        Self::spawn_with_variant(root, state, chunk_sections, None).await
+    }
+
+    /// The test-only extraction variant changes the ingest fingerprint, so restarting a server with
+    /// it on an existing state directory is a parser deploy: every stored document goes stale.
+    async fn spawn_with_variant(
+        root: &Path,
+        state: &Path,
+        chunk_sections: &str,
+        variant: Option<&str>,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_reading-mcp"));
         command
             .env("READING_MCP_LOCAL_ROOTS", root)
@@ -140,6 +151,9 @@ impl Server {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if let Some(variant) = variant {
+            command.env("READING_MCP_TEST_EXTRACTION_VARIANT", variant);
+        }
         let mut child = command.spawn().expect("server should spawn");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = child.stdout.take().expect("stdout");
@@ -256,6 +270,38 @@ impl Server {
         child.wait().await.expect("reap");
         drop(self.stdin);
     }
+}
+
+// ------------------------------------------------------------------------------------------------
+// One read answer, judged.
+// ------------------------------------------------------------------------------------------------
+
+/// The text one `read` was served, or the not-ready code it failed with.
+///
+/// A read that arrives while the document is being written may answer `not_opened`,
+/// `unknown_handle` or `stale_handle`, and nothing else: another error code, an unparsable payload
+/// or an answer with no text is a contract failure, and it panics here with the whole payload in
+/// the message.
+fn read_answer(message: &Value, handle: &str) -> Result<String, String> {
+    let result = &message["result"];
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a read of {handle} answers text: {message}"));
+    if result["isError"].as_bool() == Some(true) {
+        let payload: Value =
+            serde_json::from_str(text).unwrap_or_else(|_| json!({"error": "unparsed"}));
+        let code = payload["error"].as_str().unwrap_or("unparsed").to_owned();
+        assert!(
+            matches!(
+                code.as_str(),
+                "not_opened" | "unknown_handle" | "stale_handle"
+            ),
+            "a read during the re-ingest may only fail as not-ready: {code} ({payload})"
+        );
+        return Err(code);
+    }
+    let payload: Value = serde_json::from_str(text).expect("read payload");
+    Ok(payload["text"].as_str().unwrap_or("").to_owned())
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -507,6 +553,156 @@ async fn a_killed_chunked_ingest_never_reads_as_complete_and_recovers_byte_ident
 }
 
 // ------------------------------------------------------------------------------------------------
+// The deploy-recovery test.
+// ------------------------------------------------------------------------------------------------
+
+/// The whole JSON payload one `read` answered with: the text and its `next` handle, or the error
+/// and its `retry`.
+fn read_payload(message: &Value, handle: &str) -> Value {
+    let text = message["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a read of {handle} answers text: {message}"));
+    serde_json::from_str(text).expect("read payload")
+}
+
+/// A deterministic markdown book of `sections` sections, sized so a one-section chunk write spans
+/// dozens of transactions.
+fn markdown_book(sections: usize) -> String {
+    let mut text = String::from("# Deploy Book\n");
+    for section in 0..sections {
+        text.push_str(&format!("\n## Part {section}\n\n"));
+        for paragraph in 0..3 {
+            text.push_str(&format!(
+                "Part {section} paragraph {paragraph} first sentence. \
+                 Part {section} paragraph {paragraph} second sentence.\n\n"
+            ));
+        }
+    }
+    text
+}
+
+/// A deploy recovery is a write, so a read that arrives while it re-ingests must wait for it.
+///
+/// A parser deploy leaves every stored document stale. The first read after it — read A — takes the
+/// recovery lock and re-ingests the document in chunks, and its first transaction writes the
+/// in-progress sentinel. Read B, on the same document and while that write is still running, used
+/// to see the sentinel on its pre-lock check and answer `not_opened` at once — an answer whose only
+/// advice is `open`, which during A's write is exactly the second writer the chunked write exists
+/// to prevent. B must instead wait for A's recovery and then answer what A answered.
+async fn deploy_recovery_read_waits(root: &Path, book: &Path) {
+    let state = root.join("deploy-state");
+    let database = state_database(&state);
+
+    // The pre-deploy server ingests the book under its own ingest fingerprint.
+    let mut server = Server::spawn(root, &state, "1").await;
+    let opened = server
+        .open_book(book, false, Duration::from_secs(180))
+        .await;
+    let doc = opened["doc"].as_str().expect("doc handle").to_owned();
+    let before = server.read(&doc).await;
+    assert!(
+        !before["text"].as_str().unwrap_or("").is_empty(),
+        "the pre-deploy read serves text: {before}"
+    );
+    server.kill().await;
+
+    // The deploy: the same state directory under a different ingest fingerprint.
+    let mut deployed = Server::spawn_with_variant(root, &state, "1", Some("spaces")).await;
+
+    // Read A is the first read after the deploy: it takes the recovery lock and re-ingests.
+    let a = deployed
+        .send(
+            "tools/call",
+            json!({"name": "read", "arguments": {"from": doc}}),
+        )
+        .await;
+    // Wait for the sentinel A's first transaction commits, with the rest of the write still ahead.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while sentinel_count(&database) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the recovery re-ingest never started writing"
+        );
+        assert!(
+            !deployed
+                .responses
+                .lock()
+                .expect("responses")
+                .contains_key(&a),
+            "read A answered before its re-ingest wrote the sentinel"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    // Read B arrives in the middle of that write. Several of them, all on the same document.
+    let mut pending = Vec::new();
+    for _ in 0..3 {
+        pending.push(
+            deployed
+                .send(
+                    "tools/call",
+                    json!({"name": "read", "arguments": {"from": doc}}),
+                )
+                .await,
+        );
+    }
+    let mut answers = Vec::new();
+    for id in pending {
+        let message = deployed.wait(id, Duration::from_secs(120)).await;
+        let payload = read_payload(&message, &doc);
+        assert_ne!(
+            payload["error"], "not_opened",
+            "a read during a deploy recovery waits for it, it is not told to open again: {payload}"
+        );
+        answers.push(payload);
+    }
+    // The reads could only answer after the write they waited on had committed its completion
+    // marker; a sentinel still standing here would mean B read a document mid-write.
+    assert_eq!(
+        sentinel_count(&database),
+        0,
+        "the reads were answered after the recovery completed"
+    );
+
+    let a_payload = read_payload(&deployed.wait(a, Duration::from_secs(120)).await, &doc);
+    assert_ne!(
+        a_payload["error"], "not_opened",
+        "read A recovers: {a_payload}"
+    );
+    // The deploy changed the document's identity, so A answers the remap of its stale handle. The
+    // retry target is the current handle: it reads text, which is what B could answer instead.
+    if let Some(error) = a_payload["error"].as_str() {
+        assert_eq!(error, "stale_handle", "read A: {a_payload}");
+        let retry = a_payload["retry"].clone();
+        let target = retry["from"].as_str().expect("read retry.from").to_owned();
+        assert_ne!(target, doc, "the remap target is the recovered handle");
+        let retried = deployed
+            .tool("read", json!({"from": target}), Duration::from_secs(60))
+            .await;
+        assert!(
+            !retried["text"].as_str().unwrap_or("").is_empty(),
+            "the remap target of the recovery reads text: {retried}"
+        );
+    }
+    for payload in &answers {
+        assert_eq!(
+            *payload, a_payload,
+            "a read during the recovery answers exactly what the recovery's own read answers"
+        );
+    }
+    deployed.kill().await;
+}
+
+#[tokio::test]
+async fn a_read_during_a_deploy_recovery_reingest_waits_for_it() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root = directory.path();
+    let book = root.join("deploy-book.md");
+    std::fs::write(&book, markdown_book(40)).expect("book fixture");
+    deploy_recovery_read_waits(root, &book).await;
+}
+
+// ------------------------------------------------------------------------------------------------
 // The concurrent-reader test.
 // ------------------------------------------------------------------------------------------------
 
@@ -560,7 +756,17 @@ async fn a_concurrent_reader_never_sees_partial_or_mixed_sections() {
     let mut errors: HashMap<String, usize> = HashMap::new();
     let mut successes = 0usize;
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(15) {
+    while started.elapsed() < Duration::from_secs(60) {
+        // The re-ingest is over when its answer arrives. That is the only signal this test waits
+        // on: the moment `open` answers, the document has to read as it did before.
+        if server
+            .responses
+            .lock()
+            .expect("responses")
+            .contains_key(&refresh)
+        {
+            break;
+        }
         // Keep a few reads in flight all the time.
         while read_ids.len() < 4 {
             let handle = &handles[handle_index % handles.len()];
@@ -585,17 +791,6 @@ async fn a_concurrent_reader_never_sees_partial_or_mixed_sections() {
         }
         if arrived.is_empty() {
             tokio::time::sleep(Duration::from_millis(2)).await;
-            if server
-                .responses
-                .lock()
-                .expect("responses")
-                .contains_key(&refresh)
-            {
-                // The re-ingest is over; keep reading a moment longer, then stop.
-                if started.elapsed() > Duration::from_secs(3) {
-                    break;
-                }
-            }
             continue;
         }
         for id in arrived {
@@ -606,35 +801,22 @@ async fn a_concurrent_reader_never_sees_partial_or_mixed_sections() {
             let (_, handle) = read_ids.remove(position);
             let message = server.wait(id, Duration::from_secs(1)).await;
             reads += 1;
-            let result = &message["result"];
-            let text = result["content"][0]["text"].as_str().unwrap_or("");
-            if result["isError"].as_bool() == Some(true) {
-                let payload: Value =
-                    serde_json::from_str(text).unwrap_or_else(|_| json!({"error": "unparsed"}));
-                let code = payload["error"].as_str().unwrap_or("unparsed").to_owned();
-                assert!(
-                    matches!(
-                        code.as_str(),
-                        "not_opened" | "unknown_handle" | "stale_handle"
-                    ),
-                    "a read during the re-ingest may only fail as not-ready: {code} ({payload})"
-                );
-                *errors.entry(code).or_default() += 1;
-            } else {
-                let payload: Value = serde_json::from_str(text).expect("read payload");
-                let answer_text = payload["text"].as_str().unwrap_or("");
-                if !answer_text.is_empty() {
-                    let expected = correct.get(&handle).unwrap_or_else(|| {
-                        panic!(
-                            "{handle} answered non-empty text it never read before: {answer_text}"
-                        )
-                    });
-                    assert_eq!(
-                        answer_text, expected,
-                        "a successful read never answers partial or mixed text for {handle}"
-                    );
+            match read_answer(&message, &handle) {
+                Err(code) => *errors.entry(code).or_default() += 1,
+                Ok(answer_text) => {
+                    if !answer_text.is_empty() {
+                        let expected = correct.get(&handle).unwrap_or_else(|| {
+                            panic!(
+                                "{handle} answered non-empty text it never read before: {answer_text}"
+                            )
+                        });
+                        assert_eq!(
+                            answer_text, *expected,
+                            "a successful read never answers partial or mixed text for {handle}"
+                        );
+                    }
+                    successes += 1;
                 }
-                successes += 1;
             }
         }
     }
@@ -653,13 +835,147 @@ async fn a_concurrent_reader_never_sees_partial_or_mixed_sections() {
     );
     assert!(reads > 20, "the window held many reads: {reads}");
     assert!(successes > 0, "reads kept being served: {successes}");
-    for handle in correct.keys().take(5) {
-        let answer = server.read(handle).await;
-        assert_eq!(
-            answer["text"].as_str().expect("text"),
-            correct[handle],
-            "after the re-ingest every handle reads exactly what it read before"
+    // From this answer on — not one millisecond later — every handle reads exactly what it read
+    // before. The reads below are the wait: there is no sleep and no settling window, so a write
+    // that the read path started behind `open`'s back shows up as a failed read instead of as a
+    // check that happens to run after it has finished.
+    let settled = Instant::now() + Duration::from_secs(3);
+    let mut served = 0usize;
+    while Instant::now() < settled {
+        for handle in correct.keys().take(5) {
+            let answer = server.read(handle).await;
+            assert_eq!(
+                answer["text"].as_str().unwrap_or_else(|| panic!(
+                    "after the re-ingest {handle} must read its text, not {answer}"
+                )),
+                correct[handle],
+                "after the re-ingest every handle reads exactly what it read before"
+            );
+            served += 1;
+        }
+    }
+    assert!(served > 0, "reads kept being served after the re-ingest");
+    server.kill().await;
+}
+
+/// The same contract, hammered: an `open` with refresh, then an immediate read, many times over.
+///
+/// A client that keeps reading while `open` re-ingests the same document must not make the server
+/// start a second ingest of it. That write re-arms the in-progress marker *after* `open` has
+/// already answered, so the document stops reading for another whole write — which is exactly how
+/// a read issued after the re-ingest answered without text. Here `open`'s answer is the only
+/// completion signal: no sleep, no settling window, and every round reads the whole walked prefix
+/// as soon as it arrives.
+#[tokio::test]
+async fn every_open_refresh_is_readable_the_moment_it_returns() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root = directory.path();
+    let book = root.join("hammer-book.epub");
+    std::fs::write(&book, epub_with_chapters(12)).expect("book fixture");
+    let state = root.join("hammer-state");
+
+    let mut server = Server::spawn(root, &state, "1").await;
+    let opened = server
+        .open_book(&book, false, Duration::from_secs(180))
+        .await;
+    let doc = opened["doc"].as_str().expect("doc handle").to_owned();
+    let mut correct: HashMap<String, String> = HashMap::new();
+    let mut current = doc.clone();
+    for _ in 0..12 {
+        let answer = server.read(&current).await;
+        let Some(next) = answer["next"].as_str() else {
+            break;
+        };
+        correct.insert(
+            current.clone(),
+            answer["text"].as_str().unwrap_or("").to_owned(),
         );
+        current = next.to_owned();
+    }
+    assert!(correct.len() > 5, "the walk produced handles");
+
+    for round in 0..3 {
+        let refresh = server
+            .send(
+                "tools/call",
+                json!({"name": "open", "arguments": {"source": book.to_string_lossy(), "refresh": true}}),
+            )
+            .await;
+        // Reads in flight for the whole re-ingest: what a concurrent client does while it waits.
+        let mut pending: Vec<(u64, String)> = Vec::new();
+        let mut handle_index = 0usize;
+        loop {
+            if server
+                .responses
+                .lock()
+                .expect("responses")
+                .contains_key(&refresh)
+            {
+                break;
+            }
+            while pending.len() < 3 {
+                let handle = correct
+                    .keys()
+                    .nth(handle_index % correct.len())
+                    .expect("a handle")
+                    .clone();
+                handle_index += 1;
+                let id = server
+                    .send(
+                        "tools/call",
+                        json!({"name": "read", "arguments": {"from": handle}}),
+                    )
+                    .await;
+                pending.push((id, handle));
+            }
+            let mut arrived: Vec<(u64, String)> = Vec::new();
+            {
+                let responses = server.responses.lock().expect("responses");
+                pending.retain(|(id, handle)| {
+                    if responses.contains_key(id) {
+                        arrived.push((*id, handle.clone()));
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            for (id, handle) in arrived {
+                let message = server.wait(id, Duration::from_secs(60)).await;
+                if let Ok(text) = read_answer(&message, &handle)
+                    && !text.is_empty()
+                {
+                    assert_eq!(
+                        text, correct[&handle],
+                        "round {round}: a read during the re-ingest never answers other text for {handle}"
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        let refreshed = server.wait(refresh, Duration::from_secs(120)).await;
+        let payload: Value = serde_json::from_str(
+            refreshed["result"]["content"][0]["text"]
+                .as_str()
+                .expect("refresh answer"),
+        )
+        .expect("refresh payload");
+        assert_eq!(
+            payload["doc"].as_str().expect("doc"),
+            doc,
+            "round {round}: the re-ingest of the same bytes keeps the document handle"
+        );
+        for handle in correct.keys() {
+            let answer = server.read(handle).await;
+            assert_eq!(
+                answer["text"].as_str().unwrap_or_else(|| panic!(
+                    "round {round}: {handle} must read its text right after the re-ingest, not {answer}"
+                )),
+                correct[handle],
+                "round {round}: after the re-ingest every handle reads exactly what it read before"
+            );
+        }
     }
     server.kill().await;
 }

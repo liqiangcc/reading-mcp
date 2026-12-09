@@ -128,6 +128,8 @@ READING_MCP_LOCAL_ROOTS=/home/me/books:/home/me/docs reading-mcp
 
 策略会 canonicalize 请求路径与 root，然后要求目标必须位于某个授权 root 下。它不会把 MCP 客户端提供的路径直接当作授权依据。
 
+`open` 接受绝对路径，也接受 `browse` 返回的相对名称：相对名称按配置顺序依次在每个授权 root 下解析，取第一个存在且 canonicalize 成功的候选，不依赖服务进程的 working directory。不存在、不可读或权限不足的本地来源返回不可重试的 `invalid_argument`，不会包装成带 30 秒重试提示的 `fetch_failed`。
+
 ## State
 
 ```text

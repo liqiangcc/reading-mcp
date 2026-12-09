@@ -24,7 +24,12 @@ use super::{
 /// cuts a quote or list item that holds paragraphs into one block per paragraph. The same bytes
 /// segment into different ranges for every media type, so every stored document re-segments and
 /// every handle minted at v4 answers `stale_handle`.
-pub const TEXT_SEGMENTATION_VERSION: &str = "text-segmentation/v5";
+///
+/// v5 -> v6 is the deploy-time bump for #337 (`fq7`): a closing quote stays with the sentence it
+/// closes, so a quotation that opens in one sentence and closes after the next terminal becomes one
+/// unit (up to the long-quote guard). The same bytes segment into different ranges for every media
+/// type, so every stored document re-segments and every handle minted at v5 answers `stale_handle`.
+pub const TEXT_SEGMENTATION_VERSION: &str = "text-segmentation/v6";
 pub const TEXT_UNIT_ID_VERSION: &str = "text-unit-id/v1";
 
 /// The PDF-only sentence rules layer (PDF-6g, #232): `et al.` stays inside its sentence
@@ -52,7 +57,13 @@ pub const TEXT_UNIT_ID_VERSION: &str = "text-unit-id/v1";
 /// #139 fallback guard, so the same bytes segment into different units inside PDF paragraphs and
 /// every PDF handle minted at v2 fails closed; the bump is also in every document's ingest
 /// fingerprint, so a stored PDF re-segments on first access.
-pub const PDF_SENTENCE_RULES_VERSION: &str = "pdf-sentence-rules/v3";
+///
+/// v3 -> v4 is the deploy-time bump for the D4 PDF unit work: #334 (`pdg5`) makes a caption in a
+/// block's first two lines over a numeric body a `table`, and #339 (`fxr1`) attaches a unit that is
+/// nothing but a numbering token to the unit that follows it. Both change which units a PDF has
+/// inside its paragraphs, so every PDF handle minted at v3 fails closed; the bump is also in every
+/// document's ingest fingerprint, so a stored PDF re-segments on first access.
+pub const PDF_SENTENCE_RULES_VERSION: &str = "pdf-sentence-rules/v4";
 
 const TEXT_UNIT_ID_DOMAIN: &[u8] = b"reading-mcp/text-unit-id/v1\0";
 

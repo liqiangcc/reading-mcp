@@ -1080,7 +1080,7 @@ async fn opening_the_index_drops_v1_tables_and_their_documents_are_missing() {
                     PRIMARY KEY (document_id, owner_section_id, requested_kind, coverage_policy)
                  );
                  INSERT INTO text_unit_sets_v1(document_id, segmentation_version)
-                    VALUES ('doc:v1', 'text-segmentation/v5');
+                    VALUES ('doc:v1', 'text-segmentation/v6');
                  INSERT INTO text_unit_sections_v1(
                     document_id, owner_section_id, paragraph_coverage_json
                  ) VALUES ('doc:v1', 'section://root', '{}');
@@ -1866,7 +1866,7 @@ async fn opening_the_index_drops_v2_tables_and_their_documents_are_missing() {
                  INSERT INTO text_unit_documents_v2(
                     doc_key, document_id, content_hash, normalized_document_hash,
                     segmentation_version
-                 ) VALUES (1, 'doc:v2', 'sha256:content', 'sha256:normalized', 'text-segmentation/v5');
+                 ) VALUES (1, 'doc:v2', 'sha256:content', 'sha256:normalized', 'text-segmentation/v6');
                  INSERT INTO text_unit_sections_v2(
                     doc_key, section_key, section_id, paragraph_coverage_json
                  ) VALUES (1, 0, 'section://root', '{}');",

@@ -485,6 +485,61 @@ fn collect_section_segmentation(
     // content class: a paragraph can only be a block of its own section.
     let blocks = section_blocks(block_map, section);
     let candidates = section_paragraph_candidates(&index, &blocks);
+
+    let mut paragraphs = Vec::with_capacity(candidates.len());
+    let mut sentences = Vec::new();
+    let mut sentence_coverage = Vec::with_capacity(candidates.len());
+
+    // fp1 R-P: the verdict of every original candidate is computed before the debris merge,
+    // so the letters a debris line lacks can never change what the caption-table rule or the
+    // guard concludes about the prose the debris lands in. A merged paragraph keeps the
+    // verdict of the prose candidate it grew from; only its ranges are re-cut over the merged
+    // text. Verdicts are None where the merge can only repeat them unchanged (non-PDF).
+    let verdicts: Vec<Option<ParagraphVerdict>> = if pdf_sentence_rules {
+        candidates
+            .iter()
+            .map(|candidate| {
+                let text = index
+                    .slice(candidate.range)
+                    .expect("generated paragraph range must be a valid owner slice");
+                Some(paragraph_verdict(
+                    &index,
+                    &blocks,
+                    candidate,
+                    text,
+                    guard,
+                    pdf_sentence_rules,
+                    document_names,
+                    references_section,
+                ))
+            })
+            .collect()
+    } else {
+        candidates.iter().map(|_| None).collect()
+    };
+    // fp1 R-P (PDF only): a fallback paragraph with no letter is not a paragraph of its own.
+    // PDF extraction puts an equation number, a symbol run or a digit tail on lines of their
+    // own, and the blank lines that flank them make them whole paragraphs, where the
+    // sentence-level fp1 R-S merge cannot reach them. They are debris of the text around
+    // them, so each is kept with the paragraph it belongs to - the preceding one, or the
+    // following one at a section start - after its prose neighbour's verdict is fixed.
+    // Only Fallback candidates move: a parser-native block that is all symbols is a
+    // structural unit the parser meant to emit, and the merge is never asked to second-guess
+    // it. A debris paragraph with no prose neighbour keeps its own shape.
+    let candidates = if pdf_sentence_rules {
+        merge_letterless_fallback_paragraphs(&index, candidates, verdicts)
+    } else {
+        candidates
+            .into_iter()
+            .map(|candidate| MergedParagraphCandidate {
+                range: candidate.range,
+                source: candidate.source,
+                verdict: None,
+                range_unchanged: true,
+            })
+            .collect()
+    };
+
     let paragraph_chars = candidates
         .iter()
         .map(|candidate| candidate.range.len())
@@ -535,128 +590,39 @@ fn collect_section_segmentation(
         fallback_chars,
     };
 
-    let mut paragraphs = Vec::with_capacity(candidates.len());
-    let mut sentences = Vec::new();
-    let mut sentence_coverage = Vec::with_capacity(candidates.len());
-
-    for (offset, candidate) in candidates.into_iter().enumerate() {
+    for (offset, merged) in candidates.into_iter().enumerate() {
         let paragraph_index = offset + 1;
         let source_order = *paragraph_source_order;
         *paragraph_source_order += 1;
+        let candidate = ParagraphCandidate {
+            range: merged.range,
+            source: merged.source,
+        };
         let text = index
             .slice(candidate.range)
             .expect("generated paragraph range must be a valid owner slice");
-        let mut content_class = paragraph_content_class(&blocks, candidate.range, text);
-        // PDF-7a (#232, pdg5): a caption in a block's first two lines over a numeric body is a
-        // table, not prose. It is decided here, before the #139 guard, so the guard never sees the
-        // block and the reader gets one non-prose unit instead of a refused paragraph or a run of
-        // junk sentences. PDF-only, like PDF-6d/6e/6f: every other format keeps its classes.
-        if content_class == ParagraphContentClass::ProseOrUnknown
-            && guard == FallbackGuardProfile::PdfProse
-            && looks_like_caption_table_block(text)
-        {
-            content_class = ParagraphContentClass::Table;
-        }
-        let mut eligibility = match content_class {
-            ParagraphContentClass::ProseOrUnknown | ParagraphContentClass::NativeParagraph => {
-                SentenceEligibility::Eligible
-            }
-            ParagraphContentClass::BlockQuote
-            | ParagraphContentClass::ListItem
-            | ParagraphContentClass::CodeBlock
-            | ParagraphContentClass::Preformatted
-            | ParagraphContentClass::Table => SentenceEligibility::CoarseParagraphOnly,
+        let verdict = match merged.verdict {
+            Some(verdict) => verdict,
+            None => paragraph_verdict(
+                &index,
+                &blocks,
+                &candidate,
+                text,
+                guard,
+                pdf_sentence_rules,
+                document_names,
+                references_section,
+            ),
         };
-
-        // Fallback-only guard: a ProseOrUnknown paragraph has no parser-native
-        // provenance. When its text shows objective merge/corruption evidence
-        // (missing-space glue, doubled characters, a bibliographic masthead run),
-        // terminal-punctuation splitting would produce a fake clean sentence that
-        // hides front matter or extra body text inside one unit. Keep it coarse so
-        // strict callers can fail closed instead of trusting the over-claim.
-        // The ranges a freed paragraph already paid for: the PDF per-sentence re-check
-        // computes them to judge the sentences, and they are exactly what the eligible
-        // branch would compute again.
-        let mut freed_sentence_ranges = None;
-        if eligibility == SentenceEligibility::Eligible
-            && content_class == ParagraphContentClass::ProseOrUnknown
-            && fallback_guard_can_fire(text)
-        {
-            if guard == FallbackGuardProfile::PdfProse {
-                // PDF-6f (#232): a refused paragraph is re-checked sentence by sentence.
-                // The doubled-character and bibliographic rules stay paragraph-wide - a
-                // masthead's markers are dense only across sentence boundaries - so a
-                // paragraph they flag never reaches the per-sentence pass. Otherwise the
-                // paragraph stays refused only when one of its own sentences carries the
-                // missing-space count.
-                let references_block = references_section
-                    || (guard == FallbackGuardProfile::PdfProse
-                        && paragraph_is_references_block(text, guard));
-                if contains_doubled_character_token(text)
-                    || (has_bibliographic_metadata_run(text, guard) && !references_block)
-                {
-                    eligibility = SentenceEligibility::CoarseParagraphOnly;
-                } else {
-                    let chars = text.chars().collect::<Vec<_>>();
-                    let paragraph_events = count_glue_events(&chars, true, None);
-                    if paragraph_events < MIN_MISSING_SPACE_GLUE_EVENTS {
-                        // Eligible, as a paragraph that never fired.
-                    } else {
-                        // PDF-7e: the name set is the document's, built once in
-                        // `build_segmentation`, so the same set judges every paragraph and
-                        // every sentence - a name that repeats across paragraphs, or across
-                        // the sentences of one paragraph, is never glue. Only when no
-                        // document set is available (never for a PDF) does the paragraph
-                        // supply its own, as PDF-6e/7c did.
-                        let paragraph_names;
-                        let repeated = match document_names {
-                            Some(names) => Some(names),
-                            None => {
-                                paragraph_names = repeated_name_tokens(&chars);
-                                (!paragraph_names.is_empty()).then_some(&paragraph_names)
-                            }
-                        };
-                        let paragraph_fires = count_glue_events(&chars, true, repeated)
-                            >= MIN_MISSING_SPACE_GLUE_EVENTS;
-                        if !paragraph_fires {
-                            // Eligible, as a paragraph the shipped exemptions already
-                            // clear.
-                        } else {
-                            // PDF-6g changes no verdict: the per-sentence re-check judges
-                            // `sentence_ranges(text, range, false)`, the exact ranges `main`
-                            // uses. Judging the PDF-rule ranges would let an `et al.` or
-                            // initials join re-coarsen a paragraph `main` freed, when the
-                            // merged sentence reaches MIN_MISSING_SPACE_GLUE_EVENTS - the
-                            // same adding-up PDF-6f removed.
-                            let ranges = sentence_ranges(text, candidate.range, false);
-                            let refused = ranges.iter().any(|range| {
-                                index.slice(*range).is_ok_and(|sentence| {
-                                    let sentence_chars = sentence.chars().collect::<Vec<_>>();
-                                    count_glue_events(&sentence_chars, true, repeated)
-                                        >= MIN_MISSING_SPACE_GLUE_EVENTS
-                                })
-                            });
-                            if refused {
-                                eligibility = SentenceEligibility::CoarseParagraphOnly;
-                            } else {
-                                // The verdict ranges double as the unit ranges unless a
-                                // PDF-6g rule could rewrite them; only then does the
-                                // eligible branch need the PDF-rule ranges.
-                                let units =
-                                    if pdf_sentence_rules && pdf_sentence_rule_candidate(&chars) {
-                                        sentence_ranges(text, candidate.range, true)
-                                    } else {
-                                        ranges
-                                    };
-                                freed_sentence_ranges = Some(units);
-                            }
-                        }
-                    }
-                }
-            } else if looks_like_unreliable_fallback_text(text, guard) {
-                eligibility = SentenceEligibility::CoarseParagraphOnly;
-            }
-        }
+        let content_class = verdict.content_class;
+        let eligibility = verdict.eligibility;
+        // The verdict's cached ranges tile the original prose paragraph; a paragraph that
+        // grew by absorbing debris is re-cut over its merged text instead.
+        let freed_sentence_ranges = if merged.range_unchanged {
+            verdict.freed_sentence_ranges
+        } else {
+            None
+        };
 
         if eligibility == SentenceEligibility::CoarseParagraphOnly {
             sentence_coverage.push(SentenceCoverageBoundary::new(
@@ -680,7 +646,13 @@ fn collect_section_segmentation(
             // next one. Only a unit that is *entirely* a number moves: `The answer is 42.` still
             // ends where it did.
             let ranges = if pdf_sentence_rules {
-                attach_bare_numbering_units(text, candidate.range, ranges)
+                let ranges = attach_bare_numbering_units(text, candidate.range, ranges);
+                // fp1 R-S: a unit with no letter is not a sentence of its own. The pass runs
+                // after R-B so a numbering token R-B already attached forward is not pulled
+                // back onto the preceding sentence; only the debris R-B does not cover (a
+                // symbol run, punctuation alone, a bare number R-B's token shapes do not
+                // match, or the number R-B left at a paragraph end) moves here.
+                merge_letterless_units(text, candidate.range, ranges)
             } else {
                 ranges
             };
@@ -745,6 +717,261 @@ fn collect_section_segmentation(
     }
 
     Ok(())
+}
+
+/// The verdict one original paragraph candidate earns on its own text: its content class
+/// (including the PDF caption-table reclassification), its sentence eligibility under the
+/// fallback guard, and the sentence ranges a freed paragraph already paid for. This is
+/// exactly the computation main applies to a candidate; fp1 R-P runs it before the debris
+/// merge so the letters a debris line lacks can never change the answer the prose gets.
+#[allow(clippy::too_many_arguments)]
+fn paragraph_verdict(
+    index: &NormalizedTextIndex<'_>,
+    blocks: &[&NormalizedBlock],
+    candidate: &ParagraphCandidate,
+    text: &str,
+    guard: FallbackGuardProfile,
+    pdf_sentence_rules: bool,
+    document_names: Option<&HashSet<String>>,
+    references_section: bool,
+) -> ParagraphVerdict {
+    let mut content_class = paragraph_content_class(blocks, candidate.range, text);
+    // PDF-7a (#232, pdg5): a caption in a block's first two lines over a numeric body is a
+    // table, not prose. It is decided here, before the #139 guard, so the guard never sees the
+    // block and the reader gets one non-prose unit instead of a refused paragraph or a run of
+    // junk sentences. PDF-only, like PDF-6d/6e/6f: every other format keeps its classes.
+    if content_class == ParagraphContentClass::ProseOrUnknown
+        && guard == FallbackGuardProfile::PdfProse
+        && looks_like_caption_table_block(text)
+    {
+        content_class = ParagraphContentClass::Table;
+    }
+    let mut eligibility = match content_class {
+        ParagraphContentClass::ProseOrUnknown | ParagraphContentClass::NativeParagraph => {
+            SentenceEligibility::Eligible
+        }
+        ParagraphContentClass::BlockQuote
+        | ParagraphContentClass::ListItem
+        | ParagraphContentClass::CodeBlock
+        | ParagraphContentClass::Preformatted
+        | ParagraphContentClass::Table => SentenceEligibility::CoarseParagraphOnly,
+    };
+
+    // Fallback-only guard: a ProseOrUnknown paragraph has no parser-native
+    // provenance. When its text shows objective merge/corruption evidence
+    // (missing-space glue, doubled characters, a bibliographic masthead run),
+    // terminal-punctuation splitting would produce a fake clean sentence that
+    // hides front matter or extra body text inside one unit. Keep it coarse so
+    // strict callers can fail closed instead of trusting the over-claim.
+    // The ranges a freed paragraph already paid for: the PDF per-sentence re-check
+    // computes them to judge the sentences, and they are exactly what the eligible
+    // branch would compute again.
+    let mut freed_sentence_ranges = None;
+    if eligibility == SentenceEligibility::Eligible
+        && content_class == ParagraphContentClass::ProseOrUnknown
+        && fallback_guard_can_fire(text)
+    {
+        if guard == FallbackGuardProfile::PdfProse {
+            // PDF-6f (#232): a refused paragraph is re-checked sentence by sentence.
+            // The doubled-character and bibliographic rules stay paragraph-wide - a
+            // masthead's markers are dense only across sentence boundaries - so a
+            // paragraph they flag never reaches the per-sentence pass. Otherwise the
+            // paragraph stays refused only when one of its own sentences carries the
+            // missing-space count.
+            let references_block = references_section
+                || (guard == FallbackGuardProfile::PdfProse
+                    && paragraph_is_references_block(text, guard));
+            if contains_doubled_character_token(text)
+                || (has_bibliographic_metadata_run(text, guard) && !references_block)
+            {
+                eligibility = SentenceEligibility::CoarseParagraphOnly;
+            } else {
+                let chars = text.chars().collect::<Vec<_>>();
+                let paragraph_events = count_glue_events(&chars, true, None);
+                if paragraph_events >= MIN_MISSING_SPACE_GLUE_EVENTS {
+                    // PDF-7e: the name set is the document's, built once in
+                    // `build_segmentation`, so the same set judges every paragraph and
+                    // every sentence - a name that repeats across paragraphs, or across
+                    // the sentences of one paragraph, is never glue. Only when no
+                    // document set is available (never for a PDF) does the paragraph
+                    // supply its own, as PDF-6e/7c did.
+                    let paragraph_names;
+                    let repeated = match document_names {
+                        Some(names) => Some(names),
+                        None => {
+                            paragraph_names = repeated_name_tokens(&chars);
+                            (!paragraph_names.is_empty()).then_some(&paragraph_names)
+                        }
+                    };
+                    let paragraph_fires =
+                        count_glue_events(&chars, true, repeated) >= MIN_MISSING_SPACE_GLUE_EVENTS;
+                    if paragraph_fires {
+                        // PDF-6g changes no verdict: the per-sentence re-check judges
+                        // `sentence_ranges(text, range, false)`, the exact ranges `main`
+                        // uses. Judging the PDF-rule ranges would let an `et al.` or
+                        // initials join re-coarsen a paragraph `main` freed, when the
+                        // merged sentence reaches MIN_MISSING_SPACE_GLUE_EVENTS - the
+                        // same adding-up PDF-6f removed.
+                        let ranges = sentence_ranges(text, candidate.range, false);
+                        let refused = ranges.iter().any(|range| {
+                            index.slice(*range).is_ok_and(|sentence| {
+                                let sentence_chars = sentence.chars().collect::<Vec<_>>();
+                                count_glue_events(&sentence_chars, true, repeated)
+                                    >= MIN_MISSING_SPACE_GLUE_EVENTS
+                            })
+                        });
+                        if refused {
+                            eligibility = SentenceEligibility::CoarseParagraphOnly;
+                        } else {
+                            // The verdict ranges double as the unit ranges unless a
+                            // PDF-6g rule could rewrite them; only then does the
+                            // eligible branch need the PDF-rule ranges.
+                            let units = if pdf_sentence_rules && pdf_sentence_rule_candidate(&chars)
+                            {
+                                sentence_ranges(text, candidate.range, true)
+                            } else {
+                                ranges
+                            };
+                            freed_sentence_ranges = Some(units);
+                        }
+                    }
+                }
+            }
+        } else if looks_like_unreliable_fallback_text(text, guard) {
+            eligibility = SentenceEligibility::CoarseParagraphOnly;
+        }
+    }
+
+    ParagraphVerdict {
+        content_class,
+        eligibility,
+        freed_sentence_ranges,
+    }
+}
+
+/// What the verdict pass concludes about one original paragraph candidate, before any
+/// debris merge: the content class and sentence eligibility main computes, plus the sentence
+/// ranges a freed paragraph already paid for. Everything is exactly what main computes for
+/// the candidate as it stands; nothing in it knows about the merge that follows.
+struct ParagraphVerdict {
+    content_class: ParagraphContentClass,
+    eligibility: SentenceEligibility,
+    freed_sentence_ranges: Option<Vec<NormalizedTextRange>>,
+}
+
+/// One paragraph after the debris merge: the candidate as merged, the verdict of the
+/// original candidate its verdict comes from, and whether the range still is that original
+/// candidate's range (when it is not, the verdict's cached sentence ranges do not tile the
+/// merged text and the sentences are re-cut).
+struct MergedParagraphCandidate {
+    range: NormalizedTextRange,
+    source: ParagraphBoundarySource,
+    verdict: Option<ParagraphVerdict>,
+    range_unchanged: bool,
+}
+
+/// fp1 R-P (PDF only): merge every fallback paragraph that carries no letter into the
+/// paragraph it belongs to. Runs of consecutive debris paragraphs move as one: into the
+/// preceding prose paragraph when there is one, into the following one at a section start,
+/// and when neither neighbour is prose the run itself becomes a single all-symbols paragraph
+/// instead of a run of one-line junk paragraphs. Only Fallback candidates merge: a
+/// parser-native block keeps the provenance the parser gave it, and merging into one would
+/// break the block-range equality `paragraph_content_class` matches on. The merged paragraph
+/// carries the verdict of the prose candidate it grew from, so the caption-table rule and
+/// the guard are never re-asked a question the debris letters could answer differently.
+fn merge_letterless_fallback_paragraphs(
+    index: &NormalizedTextIndex<'_>,
+    candidates: Vec<ParagraphCandidate>,
+    mut verdicts: Vec<Option<ParagraphVerdict>>,
+) -> Vec<MergedParagraphCandidate> {
+    let mut indexed: Vec<(ParagraphCandidate, Option<ParagraphVerdict>)> = candidates
+        .into_iter()
+        .zip(verdicts.iter_mut().map(Option::take))
+        .collect();
+    let is_debris = |candidate: &ParagraphCandidate| {
+        candidate.source == ParagraphBoundarySource::Fallback
+            && index
+                .slice(candidate.range)
+                .is_ok_and(|text| !text.chars().any(is_prose_letter))
+    };
+    let wrap = |(candidate, verdict): (ParagraphCandidate, Option<ParagraphVerdict>)| {
+        MergedParagraphCandidate {
+            range: candidate.range,
+            source: candidate.source,
+            verdict,
+            range_unchanged: true,
+        }
+    };
+    if indexed.len() < 2 || !indexed.iter().any(|(candidate, _)| is_debris(candidate)) {
+        return indexed.into_iter().map(wrap).collect();
+    }
+    let mut merged: Vec<MergedParagraphCandidate> = Vec::with_capacity(indexed.len());
+    let mut iter = indexed.drain(..).peekable();
+    while let Some((candidate, verdict)) = iter.next() {
+        if !is_debris(&candidate) {
+            merged.push(wrap((candidate, verdict)));
+            continue;
+        }
+        // Collect the run of consecutive debris paragraphs this one opens.
+        let mut run_end = candidate.range.end();
+        while iter.peek().is_some_and(|(next, _)| is_debris(next)) {
+            run_end = iter.next().expect("peeked debris must exist").0.range.end();
+        }
+        // Debris merges only into a paragraph the verdict pass judged sentence-eligible
+        // prose. A refused (coarse) or non-prose block keeps exactly the characters base
+        // refused, so no input's coarse share can rise from the merge; debris next to one
+        // falls through to the all-symbols case below instead.
+        let backward = merged.last().is_some_and(|previous| {
+            previous.source == ParagraphBoundarySource::Fallback
+                && previous.verdict.as_ref().is_some_and(|verdict| {
+                    verdict.eligibility == SentenceEligibility::Eligible
+                        && matches!(
+                            verdict.content_class,
+                            ParagraphContentClass::ProseOrUnknown
+                                | ParagraphContentClass::NativeParagraph
+                        )
+                })
+        });
+        if backward {
+            let previous = merged.last_mut().expect("backward target must exist");
+            previous.range = NormalizedTextRange::new(previous.range.start(), run_end)
+                .expect("merged paragraph ranges must stay ordered");
+            previous.range_unchanged = false;
+            continue;
+        }
+        let forward = iter.peek().is_some_and(|(next, next_verdict)| {
+            next.source == ParagraphBoundarySource::Fallback
+                && next_verdict.as_ref().is_some_and(|verdict| {
+                    verdict.eligibility == SentenceEligibility::Eligible
+                        && matches!(
+                            verdict.content_class,
+                            ParagraphContentClass::ProseOrUnknown
+                                | ParagraphContentClass::NativeParagraph
+                        )
+                })
+        });
+        if forward {
+            let (next, next_verdict) = iter.next().expect("forward target must exist");
+            merged.push(MergedParagraphCandidate {
+                range: NormalizedTextRange::new(candidate.range.start(), next.range.end())
+                    .expect("merged paragraph ranges must stay ordered"),
+                source: next.source,
+                verdict: next_verdict,
+                range_unchanged: false,
+            });
+            continue;
+        }
+        // No prose neighbour either way: the all-symbols run is one paragraph of its own,
+        // with the verdict its own original text earned.
+        merged.push(MergedParagraphCandidate {
+            range: NormalizedTextRange::new(candidate.range.start(), run_end)
+                .expect("merged paragraph ranges must stay ordered"),
+            source: candidate.source,
+            verdict,
+            range_unchanged: run_end == candidate.range.end(),
+        });
+    }
+    merged
 }
 
 fn section_blocks<'a>(
@@ -1228,6 +1455,89 @@ fn spaced_decimal_point(chars: &[char], index: usize) -> bool {
     let previous = chars[..index].iter().rev().find(|ch| !ch.is_whitespace());
     previous.is_some_and(|ch| ch.is_ascii_digit())
         && next_non_whitespace(chars, index + 1).is_some_and(|ch| ch.is_ascii_digit())
+}
+
+/// fp1 R-S (PDF only): attach every sentence range that carries no letter to the sentence it
+/// belongs to.
+///
+/// PDF extraction turns an inline or display equation into its own lines, and the bits of
+/// punctuation inside it then cut sentence units out of pure debris: a symbol run such as
+/// `( 0 , 𝑥𝑥 )`, a punctuation-only unit such as `/`, or a bare number the fxr1 token
+/// shapes do not match (`( 7 )`, `42` with no period). None of them is a sentence: the unit
+/// is kept with the sentence it belongs to, the preceding one inside the same paragraph -
+/// an equation number trails the sentence it closes, and extraction debris usually lands
+/// inside or right after one - or, at a paragraph start, the following one. A paragraph
+/// that is entirely equations collapses into a single unit instead of a run of junk
+/// sentences; that is the choice for an all-math block, and it keeps the math in reading
+/// order without claiming the block is prose (the census bar rules out marking it coarse,
+/// which would raise the coarse share). The pass runs after fxr1 R-B, so a numbering token
+/// already attached forward to the text it introduces is not pulled back; only the debris
+/// R-B leaves behind moves. A range that is the only one of its paragraph has nothing to
+/// attach to and stays as it is.
+fn merge_letterless_units(
+    text: &str,
+    paragraph_range: NormalizedTextRange,
+    ranges: Vec<NormalizedTextRange>,
+) -> Vec<NormalizedTextRange> {
+    if ranges.len() < 2 {
+        return ranges;
+    }
+    let chars = text.chars().collect::<Vec<_>>();
+    let letterless = |range: NormalizedTextRange| {
+        !has_prose_letter(
+            &chars[range.start() - paragraph_range.start()..range.end() - paragraph_range.start()],
+        )
+    };
+    let mut merged: Vec<NormalizedTextRange> = Vec::with_capacity(ranges.len());
+    let mut iter = ranges.into_iter().peekable();
+    while let Some(range) = iter.next() {
+        if letterless(range) {
+            if let Some(previous) = merged.last_mut() {
+                // Inside the paragraph the unit belongs to the sentence that precedes it.
+                *previous = NormalizedTextRange::new(previous.start(), range.end())
+                    .expect("merged sentence ranges must stay ordered");
+                continue;
+            }
+            if iter.peek().is_some() {
+                // At a paragraph start there is no preceding sentence, so the debris leads
+                // the first sentence that follows it: a run of letterless ranges is kept
+                // together and joins that sentence. When no lettered unit follows (an
+                // all-math paragraph) the whole run is one unit.
+                let mut end = range.end();
+                for next in iter.by_ref() {
+                    end = next.end();
+                    if !letterless(next) {
+                        break;
+                    }
+                }
+                merged.push(
+                    NormalizedTextRange::new(range.start(), end)
+                        .expect("merged sentence ranges must stay ordered"),
+                );
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged
+}
+
+/// True when the unit carries a letter of any script - the Latin/Greek/Cyrillic alphabet of
+/// prose in any language, or a CJK ideograph, kana or hangul, all of which
+/// `char::is_alphabetic` covers. The mathematical alphanumeric symbols (U+1D400-U+1D7FF) are
+/// the exception: extraction sets math italic and bold letters from that block, so a `
+/// 𝑥𝑥` in an equation is alphabetic in Unicode but is math debris here, not prose. Every
+/// other letter - including a lone prose variable such as `X` - keeps the unit a sentence.
+fn has_prose_letter(unit: &[char]) -> bool {
+    unit.iter().any(|ch| is_prose_letter(*ch))
+}
+
+/// A letter of any script - the Latin/Greek/Cyrillic alphabet of prose in any language, or
+/// a CJK ideograph, kana or hangul, all of which `char::is_alphabetic` covers - except the
+/// mathematical alphanumeric symbols (U+1D400-U+1D7FF), which extraction uses for math
+/// italic and bold letters and prose never does.
+fn is_prose_letter(ch: char) -> bool {
+    ch.is_alphabetic() && !matches!(ch, '\u{1D400}'..='\u{1D7FF}')
 }
 
 /// The caption and theorem labels whose number can lead a line: `Fig. 3.`, `Table 2.`,
@@ -3617,8 +3927,9 @@ mod tests {
 
     /// fxr1 R-B (PDF only): a unit that is nothing but a numbering token is not a sentence.
     /// A list marker, a reference year and a caption label are attached to the text that
-    /// follows them in the same paragraph; a real one-word sentence and a trailing number
-    /// stay where they are, and a non-PDF format keeps the old boundaries.
+    /// follows them in the same paragraph; a real one-word sentence stays where it is, and
+    /// a non-PDF format keeps the old boundaries. A trailing number R-B cannot attach
+    /// forward is no sentence either, so fp1 R-S merges it into the sentence it follows.
     #[test]
     fn pdf_bare_numbering_is_attached_to_the_unit_that_follows_it() {
         for (text, expected) in [
@@ -3675,7 +3986,9 @@ mod tests {
                 vec!["The answer is 42.", "It holds."],
             ),
             ("Yes. It does.", vec!["Yes.", "It does."]),
-            ("The list ends here. 3.", vec!["The list ends here.", "3."]),
+            // fp1 R-S: a number R-B cannot attach forward (it ends the paragraph) is still
+            // not a sentence of its own, so it joins the sentence it follows instead.
+            ("The list ends here. 3.", vec!["The list ends here. 3."]),
         ] {
             let mut document = document(vec![section("s", None, text, Vec::new())]);
             document.media_type = MediaType("application/pdf".into());
@@ -3698,6 +4011,184 @@ mod tests {
                 "Introduction.",
                 "We study two factors.",
             ]]
+        );
+    }
+
+    /// fp1 R-S (PDF only): a unit with no letter is not a sentence of its own. A symbol
+    /// run inside a sentence, a punctuation-only unit and a bare number join the sentence
+    /// that precedes them in the same paragraph (or the one that follows at a paragraph
+    /// start); a display equation that is all symbols collapses into a single unit instead
+    /// of a run of junk sentences. A CJK sentence is letters, so it never moves, and a
+    /// numbering token fxr1 R-B already attached forward is not pulled back.
+    #[test]
+    fn pdf_letterless_units_join_the_sentence_they_belong_to() {
+        for (text, expected) in [
+            // A symbol run cut out of an inline equation joins the sentence before it.
+            (
+                "The bound holds here. ( 0 , \u{1D465}\u{1D465} ). The next step follows.",
+                vec![
+                    "The bound holds here. ( 0 , \u{1D465}\u{1D465} ).",
+                    "The next step follows.",
+                ],
+            ),
+            // A punctuation-only unit joins the sentence before it.
+            (
+                "The first clause ends! /. The second clause follows.",
+                vec!["The first clause ends! /.", "The second clause follows."],
+            ),
+            // A bare number (an equation number between two sentences) joins the sentence
+            // before it.
+            (
+                "The first part ends. ( 7 ). The second part follows.",
+                vec!["The first part ends. ( 7 ).", "The second part follows."],
+            ),
+            // Debris at a paragraph start leads the sentence that follows it.
+            (
+                "( 9 ) The first sentence of the paragraph.",
+                vec!["( 9 ) The first sentence of the paragraph."],
+            ),
+            // A symbol run at a paragraph start joins the sentence that follows it, and the
+            // join is not re-cut as its own unit afterwards.
+            (
+                "( 0 , \u{1D465}\u{1D465} ) . The sentence follows here.",
+                vec!["( 0 , \u{1D465}\u{1D465} ) . The sentence follows here."],
+            ),
+            // A run of letterless units at a paragraph start is kept together and joins
+            // the first lettered unit, instead of leaving a merged-but-still-letterless
+            // unit behind.
+            (
+                "( 1 ) . ( 2 ) . Then it follows.",
+                vec!["( 1 ) . ( 2 ) . Then it follows."],
+            ),
+            // The run joins only the first lettered unit: the sentences after it keep
+            // their own boundaries.
+            (
+                "( 9 ) . ( 10 ) . The first sentence. The second one.",
+                vec!["( 9 ) . ( 10 ) . The first sentence.", "The second one."],
+            ),
+            // An all-math display block collapses into one unit instead of a run of junk
+            // sentences.
+            ("( 1 ) . ( 2 ) . = 0 .", vec!["( 1 ) . ( 2 ) . = 0 ."]),
+            // A CJK sentence is letters, so it keeps its own boundary in every format.
+            (
+                "第一句在这里。第二句跟着。",
+                vec!["第一句在这里。", "第二句跟着。"],
+            ),
+        ] {
+            let mut document = document(vec![section("s", None, text, Vec::new())]);
+            document.media_type = MediaType("application/pdf".into());
+            assert_eq!(pdf6g_sentences(&document), vec![expected], "{text}");
+        }
+
+        // A numbering token fxr1 R-B attaches forward is not pulled back onto the preceding
+        // sentence: `2.` still leads the text it introduces.
+        let mut document2 = document(vec![section(
+            "s",
+            None,
+            "The overview ends here. 2. The second section starts. The rest follows.",
+            Vec::new(),
+        )]);
+        document2.media_type = MediaType("application/pdf".into());
+        assert_eq!(
+            pdf6g_sentences(&document2),
+            vec![vec![
+                "The overview ends here.",
+                "2. The second section starts.",
+                "The rest follows.",
+            ]]
+        );
+
+        // The merge is PDF-only: every other format keeps the old boundaries.
+        let mut document3 = document(vec![section(
+            "s",
+            None,
+            "The first clause ends! /. The second clause follows.",
+            Vec::new(),
+        )]);
+        document3.media_type = MediaType("text/markdown".into());
+        assert_eq!(
+            pdf6g_sentences(&document3),
+            vec![vec![
+                "The first clause ends!",
+                "/.",
+                "The second clause follows."
+            ]]
+        );
+    }
+
+    /// fp1 R-P (PDF only): a fallback paragraph with no letter is not a paragraph of its
+    /// own. Extraction debris on lines of its own joins the paragraph that precedes it (or
+    /// follows it at a section start); an all-symbols run with no prose neighbour becomes
+    /// one paragraph instead of a run of one-line junk paragraphs.
+    #[test]
+    fn pdf_letterless_paragraphs_join_the_paragraph_they_belong_to() {
+        // An equation-number line inside prose joins the paragraph before it, so its
+        // characters are never a unit of their own.
+        let mut doc1 = document(vec![section(
+            "s",
+            None,
+            "The first part ends here.\n\n( 7 )\n\nThe second part follows here.",
+            Vec::new(),
+        )]);
+        doc1.media_type = MediaType("application/pdf".into());
+        let segmentation = doc1.segmentation();
+        let seg_section = &segmentation.sections[0];
+        assert_eq!(
+            seg_section.paragraphs.len(),
+            2,
+            "the debris paragraph merges"
+        );
+        let sentences = pdf6g_sentences(&doc1);
+        let all = sentences.concat().join(" ");
+        assert!(
+            !sentences.concat().iter().any(|unit| unit.trim() == "( 7 )"),
+            "{all}"
+        );
+
+        // A debris run at a section start leads the paragraph that follows it.
+        let mut doc2 = document(vec![section(
+            "s",
+            None,
+            "( 1 )\n\n( 2 )\n\nThe paragraph starts here. It continues.",
+            Vec::new(),
+        )]);
+        doc2.media_type = MediaType("application/pdf".into());
+        let segmentation = doc2.segmentation();
+        assert_eq!(
+            segmentation.sections[0].paragraphs.len(),
+            1,
+            "the leading run merges"
+        );
+
+        // An all-symbols run with no prose neighbour anywhere in the section is one
+        // paragraph, not a run of one-line junk paragraphs.
+        let mut doc3 = document(vec![section(
+            "s",
+            None,
+            "( 1 )\n\n= + -\n\n( 2 )",
+            Vec::new(),
+        )]);
+        doc3.media_type = MediaType("application/pdf".into());
+        let segmentation = doc3.segmentation();
+        assert_eq!(
+            segmentation.sections[0].paragraphs.len(),
+            1,
+            "the all-symbols section is one paragraph"
+        );
+
+        // The merge is PDF-only: a non-PDF format keeps the debris paragraphs.
+        let mut doc4 = document(vec![section(
+            "s",
+            None,
+            "The first part ends here.\n\n( 7 )\n\nThe second part follows here.",
+            Vec::new(),
+        )]);
+        doc4.media_type = MediaType("text/markdown".into());
+        let segmentation = doc4.segmentation();
+        assert_eq!(
+            segmentation.sections[0].paragraphs.len(),
+            3,
+            "markdown keeps every paragraph"
         );
     }
 
